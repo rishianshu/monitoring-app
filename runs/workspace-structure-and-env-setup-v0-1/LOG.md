@@ -1,0 +1,5 @@
+- 2025-11-18T11:33:51Z | done: boot/read specs | next: outline plan | risks: none
+- 2025-11-18 17:05 — run started
+- 2025-11-18T11:38:40Z | done: README+linter/env scripts | next: verify testing + wrap up | risks: none
+- 2025-11-18T11:39:33Z | done: ci-check pass/fail proof + env_check | next: update state + finish summary | risks: none
+- 2025-11-18T11:40:26Z | done: sync/STATE + STORY updates | next: final handoff | risks: none

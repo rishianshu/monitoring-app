@@ -1,0 +1,2 @@
+- 2025-11-18: `tools/schema_lint.sh` enforces required README headers plus slug artifacts so ci-check can fail fast.
+- 2025-11-18: `ci-check` delegates to the schema linter to keep runtime under the 120s guardrail.

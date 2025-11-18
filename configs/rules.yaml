@@ -1,0 +1,24 @@
+version: 1
+thresholds:
+  - name: hive_partition_freshness
+    match:
+      service: hive
+      dataset: sales_daily
+    metric: partition.max_ts
+    window: 90m
+    rule: now() - value > 90m
+    severity: critical
+  - name: singlestore_replication_lag
+    match:
+      service: singlestore
+    metric: replica.lag_seconds
+    window: 15m
+    rule: value > 60
+    severity: warning
+anomalies:
+  - name: yarn_queue_latency
+    source: yarn
+    metric: queue.latency_ms
+    window: 30m
+    detector: ewma_3sigma
+    alert: sustained 30m+ spike for analytics queue
