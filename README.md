@@ -1,247 +1,83 @@
 # Monitoring App
 
-A **CLI‑first, air‑gap‑friendly monitoring companion** for Data & Analytics platforms.
-It gathers facts (metrics/logs/status), highlights anomalies, and gives L1/L2 engineers
-a fast, terminal‑native view of environment health — even when you have **no GUI**.
+The Monitoring App is a CLI- and TUI-first companion for data platform operators. It ingests
+metrics, logs, and workflow facts from bounded specs so engineers can see cluster health,
+SLAs, and anomalies even in air-gapped environments.
 
-- **Targets (MVP):** Informatica (logs + repo DB), Cloudera (Hive/Impala, YARN), SingleStore.
-- **Mode:** Spec‑first ingestion (no discovery required), optional discovery later.
-- **Storage:** Local DuckDB (hot) + Parquet spill (warm) to keep queries fast and portable.
-- **UX:** TUI dashboards + CLI commands; optional read‑only web/desktop/mobile viewers later.
-- **Safety:** Read‑only probes; zero‑egress profile for air‑gapped sites.
+## What it does (today)
+- Executes spec-bound ingestion for Informatica, Cloudera (Hive/Impala, YARN), and SingleStore.
+- Stores facts in local DuckDB with Parquet spill so queries stay fast and portable.
+- Exposes a terminal UI with health tiles, freshness summaries, and anomaly callouts.
+- Ships read-only probes so operators can inspect production estates without risking writes.
 
----
+## Architecture & modes
+- **Spec-first pipeline**: ingestion always follows a checked-in `TopologySpec` + `RulesSpec`.
+- **Tier-1 agent**: Rust binary with parsers, probes, and DuckDB/Parquet storage.
+- **Optional tier-2 enrichers**: proposal-only for RCA, summarization, and approvals.
+- **Modes**: `tiny` (spec-only, air-gapped), `small` (adds anomaly detectors), `medium+`
+  (future: outbox, PDP, reporters). The CLI defaults to TUI dashboards but can run headless.
 
-## 1) Architecture (at a glance)
+## Prerequisites
+- Rust toolchain via `rustup` (stable channel).
+- `make` for invoking project tasks.
+- `curl`, `jq`, and `yq` for scripting helpers.
+- `duckdb` CLI (v1.4.x) for the storage backend; install via `brew install duckdb` on macOS.
+- Optional: `node`, `duckdb` CLI, and OpenJDK 17+ if you plan to exercise JDBC connectors.
+Run `./scripts/env_check.sh` to print what is installed vs missing on your machine.
 
+## Quickstart
+1. Install prerequisites (Rust, make, jq, yq).
+2. Clone the repository and enter it.
+3. Run `./scripts/env_check.sh` to confirm toolchain availability.
+4. Create a working config folder and copy the samples:
+   `mkdir -p local-config && cp configs/topology.yaml local-config/topology.yaml && cp configs/rules.yaml local-config/rules.yaml` (edit them for your estate).
+5. Build the agent with `cargo build -p agent --release` (if/when the crate is present).
+6. Launch the agent with your spec directory: `./target/release/agent --config ./local-config`.
+
+## Configuration
+- `configs/topology.yaml` describes monitored nodes, services, and connection endpoints.
+- `configs/rules.yaml` captures freshness/anomaly logic per service or dataset.
+- Provide these files to the agent via `--config` or copy them into your preferred path.
+- Specs are versioned text; you can run diffs in review tools before rollout.
+
+## Project layout
 ```
-
-+--------------------+           +----------------------+
-|  Tier-1 Agent      |           |   (Optional) Tier-2  |
-|  - TUI/CLI         |  Outbox   |   Enrichers/Workspace|
-|  - Parsers/Probes  +---------->+  (RCA, summaries)    |
-|  - DuckDB/Parquet  |           |   Proposals only     |
-+---------+----------+           +----------+-----------+
-|                                 ^
-| (Spec-bound)                    |
-v                                 |
-Targets: Hive/Impala, YARN, SingleStore, Informatica
-
-```
-
-**Spec‑first:** Metric ingestion runs purely from a `TopologySpec` + `RulesSpec`.  
-**Discovery (optional):** Can draft a spec; ingestion always uses the spec as the contract.
-
----
-
-## 2) What you can do today (MVP)
-
-- **TUI Overview**: health tiles, freshness for key tables, YARN queue health, SingleStore replication lag.
-- **Spec‑only ingestion**: start the agent with a spec and get real‑time status with zero discovery.
-- **Parsers**: transform Informatica workflow/session logs into structured events.
-- **Anomalies**: EWMA/z‑score bands, Poisson spikes for error bursts.
-- **Spill/Replay**: survive restarts and bursts; keep queries fast.
-
----
-
-## 3) Repo Layout (code organization)
-
-```
-
-apps/
-agent/                 # Tier-1 Rust binary (CLI/TUI + runtime)
+README.md              # Product overview + operator playbook
+Makefile               # Fast ci-check that runs schema linting + cargo checks
+Cargo.toml             # Rust workspace manifest (apps/agent + crates/*)
+apps/agent             # Tier-1 binary crate (ma-agent)
 crates/
-core/                  # scheduling, config, hot-reload, profiles
-store-duckdb/          # DuckDB access + Parquet spill/replay
-tui/                   # Ratatui UI components + keybinds
-rules/                 # RulesSpec evaluation, thresholds, anomalies
-parsers/               # Regex/spec engines; Informatica adapters
-connectors/
-os-metrics/          # CPU/MEM/IO samplers
-jdbc-hive/           # freshness via HiveServer2
-jdbc-singlestore/    # replication lag + row deltas
-yarn/                # YARN queue/app status
-outbox-fs/             # (later) bundle writer (FS)
-pdp-facade/            # (later) RBAC/RLS filter injection
-configs/
-examples/              # sample TopologySpec/RulesSpec
+  core/                # runtime + config primitives
+  store-duckdb/        # DuckDB persistence glue
+  tui/                 # Ratatui/terminal rendering helpers
+  rules/               # Spec + anomaly evaluation helpers
+  connectors/
+    os-metrics/        # Local sampler for CPU/MEM/IO/NET
+    jdbc-ping/         # Endpoint liveness/latency probes
 scripts/
-doctor.sh              # quick env & target checks (optional)
-Makefile                 # build/test run targets
-
-````
-
-> If some crates don’t exist yet, they are **planned** in this shape so you can browse the code by concern:
-> runtime (apps/agent) → domain (crates/*) → connectors (crates/connectors/*).
-
----
-
-## 4) Prerequisites
-
-**Required for the agent**
-- **Rust** (stable) via `rustup`
-- **Make** (or run Cargo directly)
-- **curl**, **jq** (for scripts/doctor & quick checks)
-
-**Recommended for connectors**
-- **OpenJDK 17+** if you plan to use JDBC drivers that require a JVM (some Hive/Impala setups)
-- **SingleStore/MySQL client libs** (optional; native driver route)
-- **Network access** to your targets (Hive HS2, YARN RM, SingleStore, Informatica repo DB)
-
-> Strategy note: connectors can be native (e.g., MySQL) or via JDBC/JNI where appropriate. Start with what your environment supports.
-
----
-
-## 5) Quick Start
-
-```bash
-# 0) Check tools
-rustc --version
-make --version
-
-# 1) Clone and build the agent
-make build-agent          # or: cargo build -p agent --release
-
-# 2) Prepare config
-cp -r configs/examples ./local-config
-
-# 3) Run (spec-only mode)
-./target/release/agent \
-  --config ./local-config \
-  --profile tiny
-
-# 4) Open the TUI
-# The agent starts in TUI mode by default; press (?) for keybinds.
-````
-
-**Profiles**
-
-* `tiny`: spec-only ingestion, EWMA anomalies, no discovery, no Outbox
-* `small`: + change-point detectors, discovery draft (opt-in), diff view
-* `medium+`: adds outbox, PDP, reporting, etc. (future slugs)
-
----
-
-## 6) Configuration (Specs)
-
-**TopologySpec — minimal example**
-
-```yaml
-v: 1
-nodes:
-  - id: hs2-01
-    labels: { env: prod, team: finops }
-    services:
-      - id: svc-hive
-        kind: hive
-        endpoint: jdbc:hive2://hs2-01:10000/default
-  - id: mem-agg-01
-    labels: { env: prod, team: finops }
-    services:
-      - id: svc-memsql
-        kind: singlestore
-        endpoint: jdbc:mysql://mem-agg-01:3306
+  env_check.sh         # Toolchain + OS probe
+  *.sh                 # Run orchestration helpers (start_run, end_run, etc.)
+tools/
+  schema_lint.sh       # Ensures README markers + slug files exist
+runs/<slug>/           # Plans, logs, and decisions per feature
+intents/<slug>/        # Specs + acceptance owned by governance
+tests/integration      # Acceptance suites (AC1–AC10 scaffolds)
 ```
 
-**RulesSpec — minimal example**
+## Build, test, run
+- `make ci-check` runs the schema linter plus `cargo fmt --check` and `cargo test --workspace`.
+- Use `cargo build` / `cargo test` on actual components once they land in the repo.
+- For environment smoke tests, rerun `./scripts/env_check.sh` after changing machines.
+- To simulate ingestion locally, pass your edited specs via `--config` when starting the agent.
 
-```yaml
-thresholds:
-  - name: hive_partition_freshness
-    match: { service: hive, dataset: sales_daily }
-    metric: partition.max_ts
-    window: 1d
-    rule: now() - value > 90m
-    severity: critical
-anomaly:
-  - name: yarn_queue_latency
-    source: yarn
-    metric: queue.latency_ms
-    window: 30m
-    detector: ewma_3sigma
-```
+## Troubleshooting
+- **Missing tools:** run `./scripts/env_check.sh`; install anything reported as `missing`.
+- **Linter failures:** check README section headers or ensure config files still exist.
+- **Spec errors:** validate YAML with `yq`/`yamllint` and dry-run ingestion with `--check`.
+- **Slow queries:** enable Parquet spill and confirm you're on a release build of DuckDB.
 
-Point the agent at these files with `--config /path/to/dir`.
-
----
-
-## 7) Common CLI/TUI actions
-
-```bash
-# status / dashboards
-ops status
-ops freshness --table sales_daily
-ops yarn --queue analytics
-ops memsql --replication
-
-# load or swap specs on the fly (hot-reload)
-ops topo load ./local-config/topology.yaml
-ops rules load ./local-config/rules.yaml
-
-# debug / explain
-ops explain --query freshness
-```
-
-> In TUI: use `←/→` to switch panels, `f` to filter, `d` to see “what changed”, `?` for help.
-
----
-
-## 8) Build, Test, Lint
-
-```bash
-# build the agent
-make build-agent     # cargo build -p agent --release
-
-# unit & integration tests
-make test            # cargo test --workspace
-
-# format & lint
-make fmt             # cargo fmt --all
-make lint            # cargo clippy --workspace -D warnings
-
-# quick environment/targets check (if provided)
-make doctor          # scripts/doctor.sh (env & endpoint reachability)
-```
-
-**Testing approach**
-
-* **Unit** tests for rules/parsers/connectors.
-* **Integration** tests for ingestion → store → TUI data path.
-* **Golden logs** for Informatica parser stability.
-
----
-
-## 9) Environments & Profiles
-
-* **Air‑gapped**: run with `--profile tiny`; disable discovery; no network egress other than target endpoints.
-* **Dev**: enable extra logs `RUST_LOG=info` and run with `--trace` for sampler timings.
-* **Scale**: add more agents per domain (ETL/YARN/DB) and enable Parquet spill.
-
----
-
-## 10) Security notes (short)
-
-* The agent is **read‑only**; it does not issue writes to targets.
-* Zero‑egress profile available (no outbound other than your endpoints).
-* RBAC/row‑level security is part of later slugs; for now, a **dev‑only** mode is used.
-
----
-
-## 11) Troubleshooting
-
-* **Spec won’t load** → run `ops topo validate` and `ops rules validate` to see field errors.
-* **No metrics** → confirm network to HS2/YARN/MemSQL and credentials.
-* **Slow queries** → ensure Parquet spill is on; confirm DuckDB is using the release build.
-
----
-
-## 12) Roadmap (high level)
-
-* Add Hive/SingleStore freshness samplers, YARN health (MVP slugs)
-* FS Outbox + Checker approvals (governance)
-* Tier‑2 enrichers (RCA/forecasting/summaries) — proposals only
-* PDP/RBAC with label‑based row/column filtering
-* Optional read‑only web/desktop/mobile relays
-
-> For engineering governance (schemas, agent roles, run cards), see the internal meta docs.
-
+## Roadmap
+- Expand connectors (Hive freshness, SingleStore replication lag, YARN queue depth).
+- Add Tier-2 enrichers for RCA, forecast, and approvals.
+- Introduce PDP/RBAC filters with label-based policies.
+- Ship optional read-only web/desktop relays fed by the CLI agent.

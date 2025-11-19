@@ -1,0 +1,22 @@
+- 2025-11-18 22:05 — run started
+- 2025-11-18T16:35:38Z | done: boot/read specs | next: assess repo + plan | risks: scope huge
+- 2025-11-18T16:37:45Z | done: scope assessment | next: await guidance on bootstrap vs import | risks: may build wrong architecture
+- 2025-11-18 22:08 — run blocked | tests n/a | commits 0
+- 2025-11-18 22:17 — run started
+- 2025-11-18T16:47:11Z | done: resume run after guidance | next: blueprint plan + ADR | risks: workspace scaffold large
+- 2025-11-18T16:53:18Z | done: ADR + workspace skeleton + ci wiring | next: summarize + state updates | risks: future implementation large
+- 2025-11-18T16:57:22Z | done: start architecture design | next: outline modules + deps | risks: high scope
+- 2025-11-18T17:22:17Z | done: runtime+connectors+tui scaffolding; cargo test blocked by duckdb arrow compile | next: seek guidance on duckdb dependency | risks: cannot satisfy storage AC without resolution
+- 2025-11-18 22:52 — run blocked | tests cargo test fails (duckdb arrow compile) | commits 0
+- 2025-11-18 23:09 — run started
+- 2025-11-18T17:40:00Z | done: resumed run with CLI fallback directive | next: write ADR-0002 + store design | risks: CLI invocation portability
+- 2025-11-18T17:45:53Z | done: ADR-0002 + CLI store + ci-check | next: flesh out runtime features/tests | risks: CLI perf/pid mgmt
+- 2025-11-18T18:11:24Z | done: store mode abstraction + CLI session + ci-check | next: anomaly/backpressure implementation | risks: CLI perf overhead
+- 2025-11-18T18:25:32Z | done: anomaly engine w/ ewma/zscore/poisson + ci-check | next: backpressure + integration tests | risks: detectors need tuning
+- 2025-11-18T18:30:37Z | done: RSS guardrail wiring | next: integration tests + sampler mocks | risks: memory check coarse
+- 2025-11-18T19:00:41Z | done: mock storage helpers + AC1/AC8 tests + ci-check | next: build jdbc/backpressure tests | risks: watcher tempfiles, CLI requirement
+- 2025-11-18T19:23:10Z | done: jdbc/backpressure tests green | next: implement remaining integration suites | risks: remaining placeholders unresolved
+- 2025-11-18T19:45:05Z | done: backpressure/jdbc tests + rss knob + ci-check | next: remaining integration placeholders | risks: remaining AC tests incomplete
+- 2025-11-18T19:55:00Z | done: test scaffolding updates | next: flesh out remaining AC tests | risks: AC coverage still incomplete
+- 2025-11-18T20:05:00Z | done: implemented remaining integration tests + ci-check | next: review coverage + finalize AC closure | risks: airgap/backpressure tests limited in scope
+- 2025-11-19T03:45:39Z | done: all AC tests implemented + ci-check green | next: finalize state + summary | risks: none

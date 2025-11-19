@@ -1,0 +1,21 @@
+[package]
+name = "ma-agent"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+notify.workspace = true
+humantime.workspace = true
+
+ma-core = { path = "../../crates/core" }
+ma-store-duckdb = { path = "../../crates/store-duckdb" }
+ma-tui = { path = "../../crates/tui" }
+ma-rules = { path = "../../crates/rules" }
+ma-connector-os-metrics = { path = "../../crates/connectors/os-metrics" }
+ma-connector-jdbc-ping = { path = "../../crates/connectors/jdbc-ping" }

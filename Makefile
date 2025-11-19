@@ -23,6 +23,8 @@ lint-spec:
 
 ci-check:
 	@sh tools/schema_lint.sh
+	@cargo fmt --all --check
+	@cargo test --workspace --all-targets
 
 prompt:
 	@bash scripts/mk_prompt.sh $(slug)

@@ -1,0 +1,72 @@
+[package]
+name = "ma-integration-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+autobins = false
+autotests = false
+autoexamples = false
+
+[dependencies]
+anyhow.workspace = true
+ma-core = { path = "../../crates/core" }
+ma-store-duckdb = { path = "../../crates/store-duckdb" }
+ma-tui = { path = "../../crates/tui" }
+ma-rules = { path = "../../crates/rules" }
+ma-connector-os-metrics = { path = "../../crates/connectors/os-metrics" }
+ma-connector-jdbc-ping = { path = "../../crates/connectors/jdbc-ping" }
+tracing.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+chrono.workspace = true
+rand.workspace = true
+tempfile.workspace = true
+async-trait.workspace = true
+
+[[test]]
+name = "boot_spec_only"
+path = "boot_spec_only.rs"
+
+[[test]]
+name = "tui_refresh"
+path = "tui_refresh.rs"
+
+[[test]]
+name = "jdbc_ping"
+path = "jdbc_ping.rs"
+
+[[test]]
+name = "store_perf"
+path = "store_perf.rs"
+
+[[test]]
+name = "hot_reload"
+path = "hot_reload.rs"
+
+[[test]]
+name = "airgap"
+path = "airgap.rs"
+
+[[test]]
+name = "jdbc_ping_thresholds"
+path = "jdbc_ping_thresholds.rs"
+
+[[test]]
+name = "anomaly_knobs"
+path = "anomaly_knobs.rs"
+
+[[test]]
+name = "hot_reload_atomic"
+path = "hot_reload_atomic.rs"
+
+[[test]]
+name = "backpressure"
+path = "backpressure.rs"
+
+[[test]]
+name = "resilience"
+path = "resilience.rs"

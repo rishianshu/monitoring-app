@@ -1,0 +1,4 @@
+- 2025-11-18: Added ADR-0001 to document the repo-level Rust workspace bootstrap for the Tier-1 agent.
+- 2025-11-18: Root Cargo workspace uses resolver=2 + edition 2021 defaults with crate skeletons for apps/agent, core, store-duckdb, tui, rules, and connectors.
+- 2025-11-18: Integration test harness lives in `tests/integration` crate with placeholder suites for AC1–AC10; `make ci-check` now runs schema lint + cargo fmt/test.
+- 2025-11-18: Added ADR-0002 – storage uses DuckDB CLI (pinned to Homebrew v1.4.2) via a store access-mode abstraction until the Rust crate compiles cleanly.

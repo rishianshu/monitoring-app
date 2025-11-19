@@ -1,0 +1,15 @@
+[package]
+name = "ma-tui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ratatui.workspace = true
+crossterm.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true
+crossbeam-channel.workspace = true
+ma-core = { path = "../core" }

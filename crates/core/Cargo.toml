@@ -1,0 +1,26 @@
+[package]
+name = "ma-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+async-trait.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true
+rand.workspace = true
+notify.workspace = true
+sysinfo.workspace = true
+futures.workspace = true
+once_cell.workspace = true
+humantime.workspace = true
+uuid.workspace = true
+crossbeam-channel.workspace = true
+dashmap.workspace = true
+metrics.workspace = true
