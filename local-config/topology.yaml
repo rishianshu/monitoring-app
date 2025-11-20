@@ -1,0 +1,29 @@
+version: 1
+clusters:
+  - name: prod-shared
+    description: Primary shared analytics estate
+    nodes:
+      - id: hs2-01
+        labels:
+          env: prod
+          team: finops
+        services:
+          - id: svc-hive
+            kind: hive
+            endpoint: jdbc:hive2://hs2-01:10000/warehouse
+      - id: yarn-rm-01
+        labels:
+          env: prod
+          team: platform
+        services:
+          - id: svc-yarn
+            kind: yarn
+            endpoint: http://yarn-rm-01:8088/ws/v1
+      - id: mem-agg-01
+        labels:
+          env: prod
+          team: finops
+        services:
+          - id: svc-singlestore
+            kind: singlestore
+            endpoint: jdbc:mysql://mem-agg-01:3306

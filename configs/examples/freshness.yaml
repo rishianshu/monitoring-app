@@ -1,0 +1,16 @@
+v: 1
+datasets:
+  - id: ds_hive_sales
+    service_id: svc-hive
+    kind: hive
+    database: analytics
+    table: sales_daily
+    ts_expr: updated_at
+    poll_every: 30s
+  - id: ds_memsql_orders
+    service_id: svc-singlestore
+    kind: singlestore
+    database: realtime
+    table: orders_stream
+    ts_expr: updated_at
+    poll_every: 30s

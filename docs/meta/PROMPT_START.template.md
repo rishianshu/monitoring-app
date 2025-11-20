@@ -31,4 +31,4 @@ Re-parse ACCEPTANCE.md and TODO.md on every start or resume.
 
 Do not ask for confirmation unless AGENT_CODEX.md or RUNCARD.md is missing or inconsistent.
 
-Begin now.
+Begin now and keep coding straight through until the slug is finished or truly blocked.

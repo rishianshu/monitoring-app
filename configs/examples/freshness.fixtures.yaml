@@ -1,0 +1,18 @@
+v: 1
+datasets:
+  - id: ds_hive_sales
+    kind: hive
+    service_id: svc-hive
+    sequence:
+      - max_ts: "2025-11-19T03:00:00Z"
+        rowcount: 1000
+      - max_ts: "2025-11-19T04:30:00Z"
+        rowcount: 1500
+  - id: ds_memsql_orders
+    kind: singlestore
+    service_id: svc-memsql
+    sequence:
+      - max_ts: "2025-11-19T03:45:00Z"
+        rowcount: 42000
+      - max_ts: "2025-11-19T05:10:00Z"
+        rowcount: 56000

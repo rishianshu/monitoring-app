@@ -1,0 +1,15 @@
+[package]
+name = "ma-freshness-provider"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+mock = []
+default = ["mock"]
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true

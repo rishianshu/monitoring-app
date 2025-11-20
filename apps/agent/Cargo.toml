@@ -19,3 +19,6 @@ ma-tui = { path = "../../crates/tui" }
 ma-rules = { path = "../../crates/rules" }
 ma-connector-os-metrics = { path = "../../crates/connectors/os-metrics" }
 ma-connector-jdbc-ping = { path = "../../crates/connectors/jdbc-ping" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true

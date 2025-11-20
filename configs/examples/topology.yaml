@@ -1,0 +1,11 @@
+v: 1
+nodes:
+  - id: node-hive
+    labels: { env: test }
+    services:
+      - id: svc-hive
+        kind: hive
+        endpoint: jdbc:hive2://hs2-01:10000/warehouse
+      - id: svc-singlestore
+        kind: singlestore
+        endpoint: jdbc:mysql://mem-agg-01:3306/app

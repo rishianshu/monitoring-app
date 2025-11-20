@@ -1,17 +1,20 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use ma_freshness_provider::{FreshnessProvider as FixtureFreshnessProvider, MockFreshnessProvider};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
+use tokio::time::{sleep, Duration as TokioDuration};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -19,11 +22,16 @@ use sysinfo::{get_current_pid, System};
 
 use anomaly::{AnomalyEngine, AnomalyEvent, AnomalyRuleConfig};
 
-pub use specs::{RulesSpec, ServiceKind, ServiceSpec, TopologySpec};
+use specs::Severity;
+pub use specs::{
+    FreshnessDataset, FreshnessKind, FreshnessSpec, RulesSpec, ServiceKind, ServiceSpec,
+    TopologySpec,
+};
 pub use RuntimeEvent::*;
 
 mod specs {
     use super::*;
+    use humantime::parse_duration;
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct TopologySpec {
@@ -69,6 +77,48 @@ mod specs {
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct FreshnessSpec {
+        pub v: u32,
+        #[serde(default)]
+        pub datasets: Vec<FreshnessDataset>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum FreshnessKind {
+        Hive,
+        Singlestore,
+    }
+
+    impl FreshnessKind {
+        pub fn as_str(&self) -> &'static str {
+            match self {
+                FreshnessKind::Hive => "hive",
+                FreshnessKind::Singlestore => "singlestore",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct FreshnessDataset {
+        pub id: String,
+        pub service_id: String,
+        pub kind: FreshnessKind,
+        pub database: String,
+        pub table: String,
+        #[serde(rename = "ts_expr")]
+        pub ts_expr: String,
+        #[serde(default)]
+        pub r#where: Option<String>,
+        #[serde(default = "default_poll_every")]
+        pub poll_every: String,
+    }
+
+    fn default_poll_every() -> String {
+        "60s".to_string()
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct ThresholdRule {
         pub name: String,
         #[serde(rename = "match")]
@@ -96,7 +146,7 @@ mod specs {
         Poisson,
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(rename_all = "lowercase")]
     pub enum Severity {
         Info,
@@ -157,6 +207,51 @@ mod specs {
             Ok(())
         }
     }
+
+    impl FreshnessSpec {
+        pub fn validate(&self, topology: &TopologySpec) -> anyhow::Result<()> {
+            anyhow::ensure!(self.v == 1, "unsupported freshness spec version {}", self.v);
+            for dataset in &self.datasets {
+                dataset.validate(topology)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl FreshnessDataset {
+        fn validate(&self, topology: &TopologySpec) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.id.trim().is_empty(), "dataset id missing");
+            anyhow::ensure!(
+                topology
+                    .nodes
+                    .iter()
+                    .flat_map(|n| n.services.iter())
+                    .any(|svc| svc.id == self.service_id),
+                "dataset {} references unknown service {}",
+                self.id,
+                self.service_id
+            );
+            anyhow::ensure!(
+                !self.database.trim().is_empty(),
+                "database missing for {}",
+                self.id
+            );
+            anyhow::ensure!(
+                !self.table.trim().is_empty(),
+                "table missing for {}",
+                self.id
+            );
+            anyhow::ensure!(
+                parse_duration(&self.poll_every)? >= Duration::from_secs(15),
+                "poll interval must be >=15s"
+            );
+            Ok(())
+        }
+
+        pub fn poll_interval(&self) -> Duration {
+            parse_duration(&self.poll_every).unwrap_or_else(|_| Duration::from_secs(60))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +261,22 @@ pub struct MetricPoint {
     pub metric: String,
     pub value: f64,
     pub unit: String,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetFreshnessRecord {
+    pub ts: DateTime<Utc>,
+    pub dataset_id: String,
+    pub service_id: String,
+    pub kind: String,
+    pub max_ts: DateTime<Utc>,
+    pub lag_s: i64,
+    pub rowcount: i64,
+    pub status: String,
+    pub reason: Option<String>,
+    pub last_change_ts: DateTime<Utc>,
     #[serde(default)]
     pub tags: BTreeMap<String, String>,
 }
@@ -204,6 +315,8 @@ impl EndpointStatus {
 pub struct RuntimeOptions {
     pub topology_path: PathBuf,
     pub rules_path: PathBuf,
+    pub freshness_path: PathBuf,
+    pub freshness_fixtures: Option<PathBuf>,
     pub duckdb_path: PathBuf,
     pub profile: String,
     pub rss_limit_mb: u64,
@@ -214,27 +327,39 @@ pub trait Storage: Send + Sync + 'static {
     async fn init(&self) -> anyhow::Result<()>;
     async fn insert_metric_points(&self, points: &[MetricPoint]) -> anyhow::Result<()>;
     async fn insert_endpoint_health(&self, record: &EndpointHealthRecord) -> anyhow::Result<()>;
+    async fn insert_dataset_freshness(&self, record: &DatasetFreshnessRecord)
+        -> anyhow::Result<()>;
+    async fn upsert_dataset_latest(&self, record: &DatasetFreshnessRecord) -> anyhow::Result<()>;
 }
 
 #[derive(Debug, Clone)]
 pub struct SpecBundle {
     pub topology: TopologySpec,
     pub rules: RulesSpec,
+    pub freshness: specs::FreshnessSpec,
     pub version_id: Uuid,
     pub loaded_at: DateTime<Utc>,
 }
 
 impl SpecBundle {
-    pub fn load(topo_path: &Path, rules_path: &Path) -> anyhow::Result<Self> {
+    pub fn load(
+        topo_path: &Path,
+        rules_path: &Path,
+        freshness_path: &Path,
+    ) -> anyhow::Result<Self> {
         let topo_data = fs::read_to_string(topo_path)?;
         let rules_data = fs::read_to_string(rules_path)?;
+        let freshness_data = fs::read_to_string(freshness_path)?;
         let topology: TopologySpec = serde_yaml::from_str(&topo_data)?;
         topology.validate()?;
         let rules: RulesSpec = serde_yaml::from_str(&rules_data)?;
         rules.validate()?;
+        let freshness: specs::FreshnessSpec = serde_yaml::from_str(&freshness_data)?;
+        freshness.validate(&topology)?;
         Ok(Self {
             topology,
             rules,
+            freshness,
             version_id: Uuid::new_v4(),
             loaded_at: Utc::now(),
         })
@@ -244,6 +369,7 @@ impl SpecBundle {
 #[derive(Clone)]
 pub struct RuntimeHandle {
     inner: Arc<RuntimeInner>,
+    reload_tx: mpsc::Sender<()>,
 }
 
 impl RuntimeHandle {
@@ -253,6 +379,10 @@ impl RuntimeHandle {
 
     pub fn record_endpoint(&self, record: EndpointHealthRecord) {
         self.inner.record_endpoint(record);
+    }
+
+    pub fn record_dataset(&self, record: DatasetFreshnessRecord) {
+        self.inner.record_dataset(record);
     }
 
     pub fn specs(&self) -> SpecBundle {
@@ -266,6 +396,10 @@ impl RuntimeHandle {
     pub fn dropped_count(&self) -> usize {
         self.inner.dropped_count.load(Ordering::Relaxed)
     }
+
+    pub fn request_reload(&self) {
+        let _ = self.reload_tx.try_send(());
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +409,7 @@ pub enum RuntimeEvent {
     EndpointUpdate(EndpointHealthRecord),
     MetricArrived(MetricPoint),
     AnomalyTriggered(AnomalyEvent),
+    DatasetFreshness(DatasetFreshnessRecord),
 }
 
 struct RuntimeInner {
@@ -345,6 +480,25 @@ impl RuntimeInner {
             }
         });
     }
+
+    fn record_dataset(&self, record: DatasetFreshnessRecord) {
+        if let Err(err) = self
+            .event_tx
+            .send(RuntimeEvent::DatasetFreshness(record.clone()))
+        {
+            debug!(error = %err, "dataset broadcast failed");
+        }
+        let storage = Arc::clone(&self.storage);
+        tokio::spawn(async move {
+            if let Err(err) = storage.insert_dataset_freshness(&record).await {
+                warn!(error = %err, "failed to persist dataset freshness");
+            }
+            if let Err(err) = storage.upsert_dataset_latest(&record).await {
+                warn!(error = %err, "failed to upsert dataset latest");
+            }
+        });
+    }
+
     fn set_anomaly_rules(&self, configs: Vec<AnomalyRuleConfig>) {
         *self.anomaly_engine.lock() = AnomalyEngine::new(&configs);
     }
@@ -367,12 +521,13 @@ pub struct Runtime {
     _watcher: RecommendedWatcher,
     _reload_tx: mpsc::Sender<()>,
     _tasks: Vec<JoinHandle<()>>,
+    _dataset_supervisor: Arc<DatasetSupervisor>,
 }
 
 impl Runtime {
     pub async fn start(opts: RuntimeOptions, storage: Arc<dyn Storage>) -> anyhow::Result<Self> {
         storage.init().await?;
-        let specs = SpecBundle::load(&opts.topology_path, &opts.rules_path)?;
+        let specs = SpecBundle::load(&opts.topology_path, &opts.rules_path, &opts.freshness_path)?;
         let anomaly_configs = AnomalyRuleConfig::from_specs(&specs.rules.anomalies)?;
         let (event_tx, _) = broadcast::channel(1024);
         let inner = RuntimeInner {
@@ -385,10 +540,11 @@ impl Runtime {
             anomaly_engine: Mutex::new(AnomalyEngine::new(&anomaly_configs)),
             rss_limit_mb: opts.rss_limit_mb,
         };
+        let (reload_tx, mut reload_rx) = mpsc::channel::<()>(8);
         let handle = RuntimeHandle {
             inner: Arc::new(inner),
+            reload_tx: reload_tx.clone(),
         };
-        let (reload_tx, mut reload_rx) = mpsc::channel::<()>(8);
         let watcher_opts = opts.clone();
         let watcher_tx = reload_tx.clone();
         let mut watcher = notify::recommended_watcher(move |_| {
@@ -396,17 +552,42 @@ impl Runtime {
         })?;
         watcher.watch(&opts.topology_path, RecursiveMode::NonRecursive)?;
         watcher.watch(&opts.rules_path, RecursiveMode::NonRecursive)?;
+        watcher.watch(&opts.freshness_path, RecursiveMode::NonRecursive)?;
+
+        let fixture_path = opts
+            .freshness_fixtures
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("configs/examples/freshness.fixtures.yaml"));
+        let freshness_provider: Arc<dyn FixtureFreshnessProvider> =
+            Arc::new(MockFreshnessProvider::from_path(&fixture_path)?);
+        let dataset_supervisor = Arc::new(DatasetSupervisor::new(
+            handle.clone(),
+            freshness_provider.clone(),
+        ));
+        dataset_supervisor.apply(
+            specs.freshness.datasets.clone(),
+            build_threshold_map(&specs.rules.thresholds),
+        );
 
         let runtime_handle = handle.clone();
         let storage_clone = Arc::clone(&storage);
+        let supervisor_for_reload = dataset_supervisor.clone();
         let reload_task = tokio::spawn(async move {
             while let Some(_) = reload_rx.recv().await {
-                match SpecBundle::load(&watcher_opts.topology_path, &watcher_opts.rules_path) {
+                match SpecBundle::load(
+                    &watcher_opts.topology_path,
+                    &watcher_opts.rules_path,
+                    &watcher_opts.freshness_path,
+                ) {
                     Ok(bundle) => {
                         match AnomalyRuleConfig::from_specs(&bundle.rules.anomalies) {
                             Ok(configs) => runtime_handle.inner.set_anomaly_rules(configs),
                             Err(err) => warn!(error = %err, "failed to rebuild anomaly rules"),
                         }
+                        supervisor_for_reload.apply(
+                            bundle.freshness.datasets.clone(),
+                            build_threshold_map(&bundle.rules.thresholds),
+                        );
                         *runtime_handle.inner.specs.write() = bundle.clone();
                         let _ = runtime_handle
                             .inner
@@ -424,18 +605,195 @@ impl Runtime {
             }
             drop(storage_clone);
         });
+        let tasks = vec![reload_task];
 
         Ok(Self {
             handle,
             _watcher: watcher,
             _reload_tx: reload_tx,
-            _tasks: vec![reload_task],
+            _tasks: tasks,
+            _dataset_supervisor: dataset_supervisor,
         })
     }
 
     pub fn handle(&self) -> RuntimeHandle {
         self.handle.clone()
     }
+}
+
+struct DatasetSupervisor {
+    handle: RuntimeHandle,
+    provider: Arc<dyn FixtureFreshnessProvider>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    states: Arc<Mutex<HashMap<String, DatasetLoopState>>>,
+}
+
+#[derive(Clone)]
+struct DatasetLoopState {
+    last_status: String,
+    last_change: DateTime<Utc>,
+}
+
+impl DatasetSupervisor {
+    fn new(handle: RuntimeHandle, provider: Arc<dyn FixtureFreshnessProvider>) -> Self {
+        Self {
+            handle,
+            provider,
+            tasks: Mutex::new(Vec::new()),
+            states: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn apply(
+        &self,
+        datasets: Vec<FreshnessDataset>,
+        thresholds: HashMap<String, Vec<ThresholdRuleConfig>>,
+    ) {
+        self.stop_all();
+        let desired: HashSet<String> = datasets.iter().map(|d| d.id.clone()).collect();
+        {
+            let mut states = self.states.lock();
+            states.retain(|dataset_id, _| desired.contains(dataset_id));
+        }
+        for dataset in datasets {
+            let dataset_thresholds = thresholds.get(&dataset.id).cloned().unwrap_or_default();
+            self.spawn_dataset(dataset, dataset_thresholds);
+        }
+    }
+
+    fn spawn_dataset(
+        &self,
+        dataset: FreshnessDataset,
+        dataset_thresholds: Vec<ThresholdRuleConfig>,
+    ) {
+        let handle = self.handle.clone();
+        let provider = self.provider.clone();
+        let states = Arc::clone(&self.states);
+        let dataset_id = dataset.id.clone();
+        let initial_state =
+            states
+                .lock()
+                .get(&dataset_id)
+                .cloned()
+                .unwrap_or_else(|| DatasetLoopState {
+                    last_status: "green".into(),
+                    last_change: Utc::now(),
+                });
+        let task = tokio::spawn(async move {
+            let poll = dataset.poll_interval();
+            let base_sleep = TokioDuration::from_secs(std::cmp::max(1, poll.as_secs()));
+            let mut last_status = initial_state.last_status;
+            let mut last_change = initial_state.last_change;
+            loop {
+                let mut next_sleep = base_sleep;
+                let now = Utc::now();
+                let observation = provider.next_observation(&dataset.id, dataset.kind.as_str());
+                let (max_ts, rowcount, lag_s, status, reason) = match observation {
+                    Ok(obs) => {
+                        let lag = (now - obs.max_ts).num_seconds().max(0);
+                        let status = evaluate_status(lag, &dataset_thresholds);
+                        (obs.max_ts, obs.rowcount, lag, status, None)
+                    }
+                    Err(err) => {
+                        next_sleep =
+                            std::cmp::min(base_sleep.mul_f64(4.0), TokioDuration::from_secs(600));
+                        (now, 0, 0, "unknown".into(), Some(err.to_string()))
+                    }
+                };
+                if status != last_status {
+                    last_status = status.clone();
+                    last_change = now;
+                }
+                let record = DatasetFreshnessRecord {
+                    ts: now,
+                    dataset_id: dataset.id.clone(),
+                    service_id: dataset.service_id.clone(),
+                    kind: dataset.kind.as_str().to_string(),
+                    max_ts,
+                    lag_s,
+                    rowcount,
+                    status: status.clone(),
+                    reason,
+                    last_change_ts: last_change,
+                    tags: BTreeMap::new(),
+                };
+                handle.record_dataset(record);
+                {
+                    let mut state_guard = states.lock();
+                    state_guard.insert(
+                        dataset_id.clone(),
+                        DatasetLoopState {
+                            last_status: last_status.clone(),
+                            last_change,
+                        },
+                    );
+                }
+                sleep(next_sleep).await;
+            }
+        });
+        self.tasks.lock().push(task);
+    }
+
+    fn stop_all(&self) {
+        let mut tasks = self.tasks.lock();
+        for handle in tasks.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for DatasetSupervisor {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+#[derive(Clone)]
+struct ThresholdRuleConfig {
+    severity: Severity,
+    limit: i64,
+}
+
+fn build_threshold_map(
+    rules: &[specs::ThresholdRule],
+) -> HashMap<String, Vec<ThresholdRuleConfig>> {
+    let mut map: HashMap<String, Vec<ThresholdRuleConfig>> = HashMap::new();
+    for rule in rules {
+        if let Some(dataset_id) = rule.match_.get("dataset_id") {
+            if let Some(limit) = parse_rule_limit(&rule.rule) {
+                map.entry(dataset_id.clone())
+                    .or_default()
+                    .push(ThresholdRuleConfig {
+                        severity: rule.severity.clone(),
+                        limit,
+                    });
+            }
+        }
+    }
+    map
+}
+
+fn parse_rule_limit(rule: &str) -> Option<i64> {
+    let parts: Vec<_> = rule.split_whitespace().collect();
+    if parts.len() == 3 && parts[0] == "value" && (parts[1] == ">" || parts[1] == ">=") {
+        return parts[2].parse().ok();
+    }
+    None
+}
+
+fn evaluate_status(lag_s: i64, configs: &[ThresholdRuleConfig]) -> String {
+    for sev in [Severity::Critical, Severity::Warning, Severity::Info] {
+        if configs
+            .iter()
+            .any(|cfg| cfg.severity == sev && lag_s > cfg.limit)
+        {
+            return match sev {
+                Severity::Critical => "red".to_string(),
+                _ => "yellow".to_string(),
+            };
+        }
+    }
+    "green".into()
 }
 
 mod anomaly {

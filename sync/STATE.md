@@ -1,27 +1,27 @@
 # STATE SYNC (auto-updated)
 
 ## Focus Feature
-spec-first-ingestion-mvp-v0-1 (status: success)
+jdbc-dataset-freshness-hive-singlestore-v0-1 (status: success)
 
 ## Last Run
-- slug: spec-first-ingestion-mvp-v0-1
+- slug: jdbc-dataset-freshness-hive-singlestore-v0-1
 - status: success
-- duration: ~2h
-- tests: make ci-check (schema lint + cargo fmt/test); cargo test --workspace --all-targets
-- commits: 0 (pending)
-- decisions: 4
-- next_step: Prep handoff / confirm merge.
+- duration: ~3h
+- tests: cargo test -p ma-integration-tests --test freshness_{boot,hive,memsql,cli,status,perf,hot_reload,airgap,store_read,failures}
+- commits: 0
+- decisions: 1 (D-0003 mock connectors)
+- next_step: Ready for review/merge; monitor follow-up slugs if needed.
 
 ## Global Queue
 TODAY:
-- spec-first-ingestion-mvp-v0-1
+- jdbc-dataset-freshness-hive-singlestore-v0-1 (blocked)
 NEXT:
-- (tbd)
+- 
 LATER:
 - 
 
 ## Events (last 24h)
-- 2025-11-18 22:17 run resumed (spec-first-ingestion-mvp-v0-1)
-- 2025-11-18 23:22 storage blocked on duckdb crate; CLI fallback planned
-- 2025-11-18 23:46 duckdb CLI fallback implemented; work continues
-- 2025-11-19 03:45 run success (ci-check green, AC tests implemented)
+- 2025-11-19 15:57 run started (jdbc-dataset-freshness-hive-singlestore-v0-1)
+- 2025-11-19 10:41 run blocked (JDBC connector guidance needed)
+- 2025-11-19 10:50 guidance resolved (using mock connectors) — continuing implementation
+- 2025-11-19 19:44 run success (jdbc-dataset-freshness-hive-singlestore-v0-1, freshness integration tests green)

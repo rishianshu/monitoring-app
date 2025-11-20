@@ -5,8 +5,11 @@ members = [
   "crates/store-duckdb",
   "crates/tui",
   "crates/rules",
+  "crates/freshness-provider",
   "crates/connectors/os-metrics",
   "crates/connectors/jdbc-ping",
+  "crates/connectors/jdbc-hive",
+  "crates/connectors/jdbc-singlestore",
   "tests/integration"
 ]
 resolver = "2"

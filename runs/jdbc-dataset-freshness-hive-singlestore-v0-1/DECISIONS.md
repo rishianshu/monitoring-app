@@ -1,0 +1,1 @@
+- 2025-11-19: D-0003 Connector access mode — Freshness MVP uses mock Hive/SingleStore providers backed by fixtures; native JDBC drivers deferred to later slug.

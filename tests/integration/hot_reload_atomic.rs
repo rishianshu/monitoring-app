@@ -7,6 +7,7 @@ fn invalid_specs_rejected_valid_applied() {
     let tmp = tempfile::tempdir().expect("tmp");
     let topo = tmp.path().join("topology.yaml");
     let rules = tmp.path().join("rules.yaml");
+    let freshness = tmp.path().join("freshness.yaml");
     fs::write(
         &topo,
         r#"v: 1
@@ -27,7 +28,14 @@ anomaly: []
 "#,
     )
     .unwrap();
-    SpecBundle::load(&topo, &rules).expect("valid load");
+    fs::write(
+        &freshness,
+        r#"v: 1
+datasets: []
+"#,
+    )
+    .unwrap();
+    SpecBundle::load(&topo, &rules, &freshness).expect("valid load");
     fs::write(&topo, "v: 1\nnodes: []\n").unwrap();
-    assert!(SpecBundle::load(&topo, &rules).is_err());
+    assert!(SpecBundle::load(&topo, &rules, &freshness).is_err());
 }

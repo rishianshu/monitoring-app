@@ -1,0 +1,6 @@
+- 2025-11-19 15:57 — run started
+- 2025-11-19T10:29:44Z | done: boot+plan defined | next: implement freshness spec/runtime/storage | risks: large scope/time
+- 2025-11-19T10:41:22Z | done: identified JDBC connector gap | next: await guidance on mock vs real JDBC implementation | risks: cannot implement samplers/tests without direction
+- 2025-11-19T19:03:17Z | done: resumed plan w/ mock connector decision + requirements review | next: implement runtime+TUI+CLI freshness wiring | risks: scope large/time
+- 2025-11-19T19:16:32Z | done: added dataset supervisor, TUI freshness panel, and ops freshness CLI | next: write mock-backed freshness integration tests AC1-AC10 | risks: large test matrix/time
+- 2025-11-19T19:44:06Z | done: finished CLI/store perf work + ran freshness test suite | next: document decisions + update STATE/LOGS | risks: long test runtime due to duckdb CLI

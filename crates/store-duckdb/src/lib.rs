@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
-use ma_core::{EndpointHealthRecord, MetricPoint, Storage};
+use ma_core::{DatasetFreshnessRecord, EndpointHealthRecord, MetricPoint, Storage};
 use parking_lot::Mutex;
 use std::fs;
 use std::io::Write;
@@ -71,6 +71,32 @@ CREATE TABLE IF NOT EXISTS endpoint_health (
     reason TEXT,
     tags JSON
 );
+CREATE TABLE IF NOT EXISTS dataset_freshness (
+    ts TIMESTAMP,
+    dataset_id TEXT,
+    service_id TEXT,
+    kind TEXT,
+    max_ts TIMESTAMP,
+    lag_s BIGINT,
+    rowcount BIGINT,
+    status TEXT,
+    reason TEXT,
+    last_change_ts TIMESTAMP,
+    tags JSON
+);
+CREATE TABLE IF NOT EXISTS dataset_latest (
+    dataset_id TEXT PRIMARY KEY,
+    service_id TEXT,
+    kind TEXT,
+    max_ts TIMESTAMP,
+    lag_s BIGINT,
+    rowcount BIGINT,
+    status TEXT,
+    reason TEXT,
+    last_change_ts TIMESTAMP,
+    updated_ts TIMESTAMP,
+    tags JSON
+);
 COMMIT;
 "#;
         self.exec_sql(schema.to_string()).await
@@ -110,6 +136,57 @@ COMMIT;
                 .as_ref()
                 .map(|r| format!("'{}'", escape(r)))
                 .unwrap_or_else(|| "NULL".to_string()),
+            escape(&serde_json::to_string(&record.tags)?),
+        ));
+        sql.push_str("COMMIT;\n");
+        self.exec_sql(sql).await
+    }
+
+    async fn insert_dataset_freshness(
+        &self,
+        record: &DatasetFreshnessRecord,
+    ) -> anyhow::Result<()> {
+        let mut sql = String::from("BEGIN TRANSACTION;\n");
+        sql.push_str(&format!(
+            "INSERT INTO dataset_freshness (ts, dataset_id, service_id, kind, max_ts, lag_s, rowcount, status, reason, last_change_ts, tags) VALUES ('{}', '{}', '{}', '{}', '{}', {}, {}, '{}', {}, '{}', '{}');\n",
+            fmt_ts(record.ts),
+            escape(&record.dataset_id),
+            escape(&record.service_id),
+            escape(&record.kind),
+            fmt_ts(record.max_ts),
+            record.lag_s,
+            record.rowcount,
+            escape(&record.status),
+            record
+                .reason
+                .as_ref()
+                .map(|r| format!("'{}'", escape(r)))
+                .unwrap_or_else(|| "NULL".to_string()),
+            fmt_ts(record.last_change_ts),
+            escape(&serde_json::to_string(&record.tags)?),
+        ));
+        sql.push_str("COMMIT;\n");
+        self.exec_sql(sql).await
+    }
+
+    async fn upsert_dataset_latest(&self, record: &DatasetFreshnessRecord) -> anyhow::Result<()> {
+        let mut sql = String::from("BEGIN TRANSACTION;\n");
+        sql.push_str(&format!(
+            "INSERT INTO dataset_latest (dataset_id, service_id, kind, max_ts, lag_s, rowcount, status, reason, last_change_ts, updated_ts, tags) VALUES ('{}', '{}', '{}', '{}', {}, {}, '{}', {}, '{}', '{}', '{}') ON CONFLICT(dataset_id) DO UPDATE SET service_id=excluded.service_id, kind=excluded.kind, max_ts=excluded.max_ts, lag_s=excluded.lag_s, rowcount=excluded.rowcount, status=excluded.status, reason=excluded.reason, last_change_ts=excluded.last_change_ts, updated_ts=excluded.updated_ts, tags=excluded.tags;\n",
+            escape(&record.dataset_id),
+            escape(&record.service_id),
+            escape(&record.kind),
+            fmt_ts(record.max_ts),
+            record.lag_s,
+            record.rowcount,
+            escape(&record.status),
+            record
+                .reason
+                .as_ref()
+                .map(|r| format!("'{}'", escape(r)))
+                .unwrap_or_else(|| "NULL".to_string()),
+            fmt_ts(record.last_change_ts),
+            fmt_ts(record.ts),
             escape(&serde_json::to_string(&record.tags)?),
         ));
         sql.push_str("COMMIT;\n");

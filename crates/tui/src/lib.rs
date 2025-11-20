@@ -1,9 +1,12 @@
-use crossbeam_channel::bounded;
+use chrono::{Duration as ChronoDuration, Utc};
+use crossbeam_channel::{bounded, RecvTimeoutError};
 use crossterm::event::{self, Event, KeyCode};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ma_core::{EndpointHealthRecord, EndpointStatus, RuntimeEvent, RuntimeHandle};
+use ma_core::{
+    DatasetFreshnessRecord, EndpointHealthRecord, EndpointStatus, RuntimeEvent, RuntimeHandle,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Style};
@@ -14,10 +17,13 @@ use std::collections::HashMap;
 use std::io::{stdout, Stdout};
 use std::time::Duration;
 
+const DEFAULT_DIFF_WINDOW_SECS: i64 = 15 * 60;
+
 #[derive(Clone, Default)]
 struct UiSnapshot {
     overview: HashMap<EndpointStatus, usize>,
     endpoints: Vec<EndpointHealthRecord>,
+    datasets: Vec<DatasetFreshnessRecord>,
 }
 
 impl UiSnapshot {
@@ -52,12 +58,62 @@ impl UiSnapshot {
             ),
         ])
     }
+
+    fn freshness_lines(&self, diff_mode: bool, diff_window: ChronoDuration) -> Vec<Line> {
+        let mut datasets = self.datasets.clone();
+        datasets.sort_by(|a, b| b.lag_s.cmp(&a.lag_s).then(a.dataset_id.cmp(&b.dataset_id)));
+        if diff_mode {
+            let cutoff = Utc::now() - diff_window;
+            datasets.retain(|record| record.last_change_ts >= cutoff);
+        }
+        let mut lines = Vec::new();
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<18}", "dataset"),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(
+                format!("{:<12}", "service"),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(
+                format!("{:<10}", "max_ts"),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(format!("{:<8}", "lag_s"), Style::default().fg(Color::Cyan)),
+            Span::styled(format!("{:<8}", "status"), Style::default().fg(Color::Cyan)),
+            Span::styled("reason", Style::default().fg(Color::Cyan)),
+        ]));
+        if datasets.is_empty() {
+            lines.push(Line::from("no dataset samples yet"));
+            return lines;
+        }
+        for record in datasets {
+            let ts_str = record.max_ts.format("%H:%M:%S").to_string();
+            let status_style = match record.status.as_str() {
+                "red" => Style::default().fg(Color::Red),
+                "yellow" => Style::default().fg(Color::Yellow),
+                "green" => Style::default().fg(Color::Green),
+                _ => Style::default().fg(Color::Magenta),
+            };
+            lines.push(Line::from(vec![
+                Span::raw(format!("{:<18}", record.dataset_id)),
+                Span::raw(format!("{:<12}", record.service_id)),
+                Span::raw(format!("{:<10}", ts_str)),
+                Span::raw(format!("{:<8}", record.lag_s)),
+                Span::styled(format!("{:<8}", record.status.to_uppercase()), status_style),
+                Span::raw(record.reason.clone().unwrap_or_else(|| "".to_string())),
+            ]));
+        }
+        lines
+    }
 }
 
 #[derive(Default)]
 struct UiState {
     overview: HashMap<EndpointStatus, usize>,
     endpoints: HashMap<String, EndpointHealthRecord>,
+    datasets: HashMap<String, DatasetFreshnessRecord>,
 }
 
 impl UiState {
@@ -70,6 +126,9 @@ impl UiState {
             RuntimeEvent::MetricArrived(_point) => {}
             RuntimeEvent::AnomalyTriggered(_event) => {}
             RuntimeEvent::SpecsApplied(_) | RuntimeEvent::ReloadRejected(_) => {}
+            RuntimeEvent::DatasetFreshness(record) => {
+                self.datasets.insert(record.dataset_id.clone(), record);
+            }
         }
     }
 
@@ -84,6 +143,7 @@ impl UiState {
         UiSnapshot {
             overview: self.overview.clone(),
             endpoints: self.endpoints.values().cloned().collect(),
+            datasets: self.datasets.values().cloned().collect(),
         }
     }
 }
@@ -116,18 +176,28 @@ fn render_loop(rx: crossbeam_channel::Receiver<UiSnapshot>) -> anyhow::Result<()
     crossterm::execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-
-    while let Ok(snapshot) = rx.recv() {
-        draw_frame(&mut terminal, &snapshot)?;
+    let mut snapshot = UiSnapshot::default();
+    let diff_window = ChronoDuration::seconds(DEFAULT_DIFF_WINDOW_SECS);
+    let mut diff_mode = false;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(new_snapshot) => snapshot = new_snapshot,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        draw_frame(&mut terminal, &snapshot, diff_mode, diff_window)?;
         if event::poll(Duration::from_millis(10))? {
             if let Event::Key(key) = event::read()? {
-                if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
-                    break;
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Char('d') | KeyCode::Char('D') => {
+                        diff_mode = !diff_mode;
+                    }
+                    _ => {}
                 }
             }
         }
     }
-
     cleanup_terminal(&mut terminal)?;
     Ok(())
 }
@@ -135,11 +205,17 @@ fn render_loop(rx: crossbeam_channel::Receiver<UiSnapshot>) -> anyhow::Result<()
 fn draw_frame(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     snapshot: &UiSnapshot,
+    diff_mode: bool,
+    diff_window: ChronoDuration,
 ) -> anyhow::Result<()> {
     terminal.draw(|frame| {
         let layout = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Percentage(35),
+                Constraint::Percentage(62),
+            ])
             .split(frame.size());
 
         let overview_block = Paragraph::new(snapshot.overview_text())
@@ -167,6 +243,19 @@ fn draw_frame(
         let endpoints_block = Paragraph::new(endpoint_lines)
             .block(Block::default().title("Endpoints").borders(Borders::ALL));
         frame.render_widget(endpoints_block, layout[1]);
+
+        let freshness_lines = snapshot.freshness_lines(diff_mode, diff_window);
+        let title = if diff_mode {
+            format!(
+                "Freshness Δ{}m",
+                std::cmp::max(1_i64, diff_window.num_minutes())
+            )
+        } else {
+            "Freshness (lag desc)".to_string()
+        };
+        let freshness_block = Paragraph::new(freshness_lines)
+            .block(Block::default().title(title).borders(Borders::ALL));
+        frame.render_widget(freshness_block, layout[2]);
     })?;
     Ok(())
 }

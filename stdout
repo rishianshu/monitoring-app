@@ -1,0 +1,51 @@
+{
+    "total_bytes_written": 0,
+    "total_bytes_read": 0,
+    "rows_returned": 1,
+    "latency": 0.006574,
+    "result_set_size": 4,
+    "cumulative_rows_scanned": 0,
+    "cpu_time": 0.0001045,
+    "extra_info": {},
+    "system_peak_buffer_memory": 0,
+    "blocked_thread_time": 0.0,
+    "cumulative_cardinality": 2,
+    "system_peak_temp_dir_size": 0,
+    "query_name": "SELECT 1",
+    "children": [
+        {
+            "total_bytes_written": 0,
+            "result_set_size": 4,
+            "operator_timing": 6.25e-7,
+            "operator_rows_scanned": 0,
+            "cumulative_rows_scanned": 0,
+            "operator_cardinality": 1,
+            "operator_type": "PROJECTION",
+            "total_bytes_read": 0,
+            "operator_name": "PROJECTION",
+            "cpu_time": 0.0001045,
+            "extra_info": {
+                "Projections": "1",
+                "Estimated Cardinality": "1"
+            },
+            "cumulative_cardinality": 2,
+            "children": [
+                {
+                    "cumulative_cardinality": 1,
+                    "extra_info": {},
+                    "operator_name": "DUMMY_SCAN",
+                    "cpu_time": 0.000103875,
+                    "cumulative_rows_scanned": 0,
+                    "operator_rows_scanned": 0,
+                    "operator_timing": 0.000103875,
+                    "result_set_size": 4,
+                    "total_bytes_read": 0,
+                    "operator_type": "DUMMY_SCAN",
+                    "total_bytes_written": 0,
+                    "operator_cardinality": 1,
+                    "children": []
+                }
+            ]
+        }
+    ]
+}

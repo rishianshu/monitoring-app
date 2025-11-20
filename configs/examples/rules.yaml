@@ -1,0 +1,15 @@
+v: 1
+thresholds:
+  - name: hive_freshness_critical
+    match: { dataset_id: ds_hive_sales }
+    metric: lag_s
+    window: 0s
+    rule: value > 3600
+    severity: critical
+  - name: memsql_freshness_warn
+    match: { dataset_id: ds_memsql_orders }
+    metric: lag_s
+    window: 0s
+    rule: value > 900
+    severity: warning
+anomaly: []

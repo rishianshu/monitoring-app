@@ -1,15 +1,20 @@
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use ma_core::{
-    EndpointHealthRecord, EndpointStatus, MetricPoint, Runtime, RuntimeHandle, RuntimeOptions,
-    Storage,
+    DatasetFreshnessRecord, EndpointHealthRecord, EndpointStatus, MetricPoint, Runtime,
+    RuntimeEvent, RuntimeHandle, RuntimeOptions, Storage,
 };
+use ma_store_duckdb::{DuckDbStore, StoreMode};
 use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
+use tokio::time::{timeout, Duration as TokioDuration};
 
 pub struct RuntimeFixture {
     runtime: Runtime,
@@ -29,6 +34,10 @@ impl RuntimeFixture {
     pub fn rules_path(&self) -> &Path {
         &self.spec.rules
     }
+
+    pub fn freshness_path(&self) -> &Path {
+        &self.spec.freshness
+    }
 }
 
 pub async fn start_runtime_with_mock() -> RuntimeFixture {
@@ -38,6 +47,11 @@ pub async fn start_runtime_with_mock() -> RuntimeFixture {
         RuntimeOptions {
             topology_path: spec.topology.clone(),
             rules_path: spec.rules.clone(),
+            freshness_path: spec.freshness.clone(),
+            freshness_fixtures: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../configs/examples/freshness.fixtures.yaml"),
+            ),
             duckdb_path: spec.db_path(),
             profile: "tiny".to_string(),
             rss_limit_mb: u64::MAX,
@@ -57,6 +71,7 @@ struct SpecFixture {
     tmp: TempDir,
     topology: PathBuf,
     rules: PathBuf,
+    freshness: PathBuf,
 }
 
 impl SpecFixture {
@@ -64,6 +79,7 @@ impl SpecFixture {
         let tmp = tempfile::tempdir().expect("tmp");
         let topology = tmp.path().join("topology.yaml");
         let rules = tmp.path().join("rules.yaml");
+        let freshness = tmp.path().join("freshness.yaml");
         fs::write(
             &topology,
             r#"v: 1
@@ -95,10 +111,25 @@ anomaly:
 "#,
         )
         .unwrap();
+        fs::write(
+            &freshness,
+            r#"v: 1
+datasets:
+  - id: ds-test
+    service_id: svc-jdbc
+    kind: hive
+    database: analytics
+    table: sales
+    ts_expr: updated_at
+    poll_every: 60s
+"#,
+        )
+        .unwrap();
         Self {
             tmp,
             topology,
             rules,
+            freshness,
         }
     }
 
@@ -112,6 +143,7 @@ pub struct MockStorage {
     init_called: AtomicBool,
     metrics: Mutex<Vec<MetricPoint>>,
     endpoints: Mutex<Vec<EndpointHealthRecord>>,
+    datasets: Mutex<Vec<ma_core::DatasetFreshnessRecord>>,
 }
 
 impl MockStorage {
@@ -144,6 +176,21 @@ impl Storage for MockStorage {
         self.endpoints.lock().unwrap().push(record.clone());
         Ok(())
     }
+
+    async fn insert_dataset_freshness(
+        &self,
+        record: &ma_core::DatasetFreshnessRecord,
+    ) -> anyhow::Result<()> {
+        self.datasets.lock().unwrap().push(record.clone());
+        Ok(())
+    }
+
+    async fn upsert_dataset_latest(
+        &self,
+        _record: &ma_core::DatasetFreshnessRecord,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 pub fn sample_metric(value: f64) -> MetricPoint {
@@ -171,4 +218,193 @@ pub fn sample_endpoint(status: EndpointStatus) -> EndpointHealthRecord {
 
 pub fn pending(feature: &str) {
     eprintln!("integration pending: {feature}");
+}
+
+pub async fn wait_for_dataset_event(
+    handle: &RuntimeHandle,
+    dataset_id: &str,
+    window: TokioDuration,
+) -> Result<DatasetFreshnessRecord> {
+    let mut events = handle.subscribe_events();
+    let target = dataset_id.to_string();
+    let record = timeout(window, async move {
+        loop {
+            match events.recv().await {
+                Ok(RuntimeEvent::DatasetFreshness(record)) if record.dataset_id == target => {
+                    return Ok(record);
+                }
+                Ok(_) => continue,
+                Err(err) => bail!("event channel closed: {err}"),
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("timed out waiting for dataset {dataset_id}"))??;
+    Ok(record)
+}
+
+pub struct FreshnessEnv {
+    _tmp: TempDir,
+    pub topology: PathBuf,
+    pub rules: PathBuf,
+    pub freshness: PathBuf,
+    pub fixtures: PathBuf,
+    pub duckdb: PathBuf,
+}
+
+impl FreshnessEnv {
+    pub fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let env = Self {
+            topology: tmp.path().join("topology.yaml"),
+            rules: tmp.path().join("rules.yaml"),
+            freshness: tmp.path().join("freshness.yaml"),
+            fixtures: tmp.path().join("freshness.fixtures.yaml"),
+            duckdb: tmp.path().join("freshness.duckdb"),
+            _tmp: tmp,
+        };
+        env.write_topology(default_topology());
+        env.write_rules(default_rules());
+        env.write_freshness(default_freshness());
+        env.write_fixtures(default_fixtures());
+        env
+    }
+
+    pub fn write_topology(&self, contents: &str) {
+        fs::write(&self.topology, contents).expect("topology write");
+    }
+
+    pub fn write_rules(&self, contents: &str) {
+        fs::write(&self.rules, contents).expect("rules write");
+    }
+
+    pub fn write_freshness(&self, contents: &str) {
+        fs::write(&self.freshness, contents).expect("freshness write");
+    }
+
+    pub fn write_fixtures(&self, contents: &str) {
+        fs::write(&self.fixtures, contents).expect("fixtures write");
+    }
+
+    pub async fn start_runtime(&self) -> Result<FreshnessRuntime> {
+        let store = Arc::new(DuckDbStore::new(StoreMode::Cli, &self.duckdb)?);
+        store.init().await?;
+        let runtime = Runtime::start(
+            RuntimeOptions {
+                topology_path: self.topology.clone(),
+                rules_path: self.rules.clone(),
+                freshness_path: self.freshness.clone(),
+                freshness_fixtures: Some(self.fixtures.clone()),
+                duckdb_path: self.duckdb.clone(),
+                profile: "tiny".to_string(),
+                rss_limit_mb: 500,
+            },
+            store.clone(),
+        )
+        .await?;
+        Ok(FreshnessRuntime {
+            runtime,
+            _store: store,
+        })
+    }
+
+    pub fn duckdb_path(&self) -> &Path {
+        &self.duckdb
+    }
+
+    pub fn run_cli_freshness(&self, extra: &[&str]) -> Result<String> {
+        let bin_path = env::var("CARGO_BIN_EXE_ma-agent").ok();
+        let mut cmd = if let Some(bin) = bin_path {
+            Command::new(bin)
+        } else {
+            let mut cargo = Command::new("cargo");
+            let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|p| p.parent())
+                .context("workspace root not found")?;
+            cargo.current_dir(workspace);
+            cargo
+                .arg("run")
+                .arg("-p")
+                .arg("ma-agent")
+                .arg("--quiet")
+                .arg("--");
+            cargo
+        };
+        cmd.arg("--topology")
+            .arg(&self.topology)
+            .arg("--rules")
+            .arg(&self.rules)
+            .arg("--freshness")
+            .arg(&self.freshness)
+            .arg("--freshness-fixtures")
+            .arg(&self.fixtures)
+            .arg("--duckdb")
+            .arg(&self.duckdb)
+            .arg("ops")
+            .arg("freshness");
+        for arg in extra {
+            cmd.arg(arg);
+        }
+        let output = cmd.output().context("ma-agent ops freshness failed")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "ops freshness failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(String::from_utf8(output.stdout)?)
+    }
+}
+
+pub struct FreshnessRuntime {
+    runtime: Runtime,
+    _store: Arc<DuckDbStore>,
+}
+
+impl FreshnessRuntime {
+    pub fn handle(&self) -> RuntimeHandle {
+        self.runtime.handle()
+    }
+}
+
+fn default_topology() -> &'static str {
+    r#"v: 1
+nodes:
+  - id: node-a
+    services:
+      - id: svc-hive
+        kind: hive
+        endpoint: jdbc:hive2://mock-hive:10000/warehouse
+      - id: svc-singlestore
+        kind: singlestore
+        endpoint: jdbc:mysql://mock-memsql:3306/app
+"#
+}
+
+fn default_rules() -> &'static str {
+    "thresholds: []\nanomaly: []\n"
+}
+
+fn default_freshness() -> &'static str {
+    r#"v: 1
+datasets:
+  - id: ds-hive
+    service_id: svc-hive
+    kind: hive
+    database: analytics
+    table: sales_daily
+    ts_expr: updated_at
+    poll_every: 15s
+"#
+}
+
+fn default_fixtures() -> &'static str {
+    r#"v: 1
+datasets:
+  - id: ds-hive
+    sequence:
+      - max_ts: "2025-01-01T00:00:00Z"
+        rowcount: 100
+"#
 }

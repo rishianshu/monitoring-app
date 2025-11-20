@@ -70,3 +70,43 @@ path = "backpressure.rs"
 [[test]]
 name = "resilience"
 path = "resilience.rs"
+
+[[test]]
+name = "freshness_boot"
+path = "freshness_boot.rs"
+
+[[test]]
+name = "freshness_hive"
+path = "freshness_hive.rs"
+
+[[test]]
+name = "freshness_memsql"
+path = "freshness_memsql.rs"
+
+[[test]]
+name = "freshness_cli"
+path = "freshness_cli.rs"
+
+[[test]]
+name = "freshness_status"
+path = "freshness_status.rs"
+
+[[test]]
+name = "freshness_perf"
+path = "freshness_perf.rs"
+
+[[test]]
+name = "freshness_hot_reload"
+path = "freshness_hot_reload.rs"
+
+[[test]]
+name = "freshness_airgap"
+path = "freshness_airgap.rs"
+
+[[test]]
+name = "freshness_store_read"
+path = "freshness_store_read.rs"
+
+[[test]]
+name = "freshness_failures"
+path = "freshness_failures.rs"

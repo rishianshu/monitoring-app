@@ -1,0 +1,9 @@
+[package]
+name = "ma-connector-jdbc-hive"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow.workspace = true
+ma-freshness-provider = { path = "../../freshness-provider" }
+ma-core = { path = "../../core" }
