@@ -72,6 +72,46 @@ name = "resilience"
 path = "resilience.rs"
 
 [[test]]
+name = "yarn_boot"
+path = "yarn_boot.rs"
+
+[[test]]
+name = "yarn_ingest"
+path = "yarn_ingest.rs"
+
+[[test]]
+name = "yarn_cli"
+path = "yarn_cli.rs"
+
+[[test]]
+name = "yarn_tui"
+path = "yarn_tui.rs"
+
+[[test]]
+name = "yarn_rules"
+path = "yarn_rules.rs"
+
+[[test]]
+name = "yarn_perf"
+path = "yarn_perf.rs"
+
+[[test]]
+name = "yarn_hot_reload"
+path = "yarn_hot_reload.rs"
+
+[[test]]
+name = "yarn_airgap"
+path = "yarn_airgap.rs"
+
+[[test]]
+name = "yarn_backpressure"
+path = "yarn_backpressure.rs"
+
+[[test]]
+name = "yarn_resilience"
+path = "yarn_resilience.rs"
+
+[[test]]
 name = "freshness_boot"
 path = "freshness_boot.rs"
 

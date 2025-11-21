@@ -1,0 +1,39 @@
+v: 1
+monitors:
+  - service_id: svc-yarn
+    selectors:
+      queue: root.default
+      appType: spark
+    sequence:
+      - apps:
+          - id: application_1700000000000_0001
+            name: spark-etl
+            user: etl
+            queue: root.default
+            applicationType: spark
+            state: RUNNING
+            finalStatus: UNDEFINED
+            submittedTime: "2025-11-20T06:50:00Z"
+            startedTime: "2025-11-20T06:55:00Z"
+            finishedTime: null
+      - apps:
+          - id: application_1700000000000_0001
+            name: spark-etl
+            user: etl
+            queue: root.default
+            applicationType: spark
+            state: FINISHED
+            finalStatus: SUCCEEDED
+            submittedTime: "2025-11-20T06:50:00Z"
+            startedTime: "2025-11-20T06:55:00Z"
+            finishedTime: "2025-11-20T07:05:00Z"
+          - id: application_1700000000000_0002
+            name: spark-adhoc
+            user: analyst
+            queue: root.default
+            applicationType: spark
+            state: ACCEPTED
+            finalStatus: UNDEFINED
+            submittedTime: "2025-11-20T07:00:00Z"
+            startedTime: null
+            finishedTime: null

@@ -29,16 +29,49 @@ Run `./scripts/env_check.sh` to print what is installed vs missing on your machi
 1. Install prerequisites (Rust, make, jq, yq).
 2. Clone the repository and enter it.
 3. Run `./scripts/env_check.sh` to confirm toolchain availability.
-4. Create a working config folder and copy the samples:
-   `mkdir -p local-config && cp configs/topology.yaml local-config/topology.yaml && cp configs/rules.yaml local-config/rules.yaml` (edit them for your estate).
-5. Build the agent with `cargo build -p agent --release` (if/when the crate is present).
-6. Launch the agent with your spec directory: `./target/release/agent --config ./local-config`.
+4. Create a working config folder and copy the samples (edit them for your estate):
+   ```bash
+   mkdir -p local-config
+   cp configs/topology.yaml local-config/topology.yaml
+   cp configs/rules.yaml local-config/rules.yaml
+   cp configs/freshness.yaml local-config/freshness.yaml
+   cp configs/jobs.yaml local-config/jobs.yaml
+   ```
+5. Build the agent with `cargo build -p ma-agent --release`.
+6. Launch the agent with the sample specs + fixtures (press `q` to exit the TUI):
+   ```bash
+   ./target/release/ma-agent \
+     --topology configs/examples/topology.yaml \
+     --rules configs/examples/rules.yaml \
+     --freshness configs/examples/freshness.yaml \
+     --freshness-fixtures configs/examples/freshness.fixtures.yaml \
+     --jobs configs/examples/jobs.yaml \
+     --yarn-fixtures configs/examples/yarn.fixtures.yaml \
+     --duckdb monitoring.duckdb
+   ```
+   Replace the `configs/examples/*.yaml` files with your own specs when pointing at
+   non-mock environments.
 
 ## Configuration
 - `configs/topology.yaml` describes monitored nodes, services, and connection endpoints.
 - `configs/rules.yaml` captures freshness/anomaly logic per service or dataset.
-- Provide these files to the agent via `--config` or copy them into your preferred path.
+- `configs/freshness.yaml` (FreshnessSpec) declares Hive/SingleStore dataset monitors.
+- `configs/jobs.yaml` (JobHealthSpec) declares YARN job monitors (queues, app types, poll cadence).
+- Optional fixture files (`configs/examples/freshness.fixtures.yaml`, `configs/examples/yarn.fixtures.yaml`)
+  provide deterministic mock data for local testing; pass them via
+  `--freshness-fixtures` and `--yarn-fixtures`.
 - Specs are versioned text; you can run diffs in review tools before rollout.
+
+### CLI utilities
+- `ma-agent ops freshness [--dataset <id>] [--since 1h] [--json]` reads `dataset_latest`
+  from DuckDB and prints freshness lag + status per dataset.
+- `ma-agent ops yarn jobs [--state RUNNING] [--queue root.default] [--since 2h] [--json]`
+  queries `yarn_latest` to summarize queue wait + state, matching AC3.
+
+### TUI shortcuts
+- `f` cycles queue filters for the Jobs panel, `t` cycles appType filters, `d` toggles
+  the freshness diff window, and `q`/`Esc` exits the UI. The Jobs panel orders workloads
+  worst-first (failures → yellow → unknown → green).
 
 ## Project layout
 ```

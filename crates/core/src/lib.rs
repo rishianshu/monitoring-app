@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use ma_connector_yarn::{MockYarnProvider as MockYarnConnector, YarnProvider};
 use ma_freshness_provider::{FreshnessProvider as FixtureFreshnessProvider, MockFreshnessProvider};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
@@ -12,7 +13,7 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, Duration as TokioDuration};
 use tracing::{debug, warn};
@@ -24,8 +25,8 @@ use anomaly::{AnomalyEngine, AnomalyEvent, AnomalyRuleConfig};
 
 use specs::Severity;
 pub use specs::{
-    FreshnessDataset, FreshnessKind, FreshnessSpec, RulesSpec, ServiceKind, ServiceSpec,
-    TopologySpec,
+    FreshnessDataset, FreshnessKind, FreshnessSpec, JobHealthSpec, JobMonitor, RulesSpec,
+    ServiceKind, ServiceSpec, TopologySpec,
 };
 pub use RuntimeEvent::*;
 
@@ -65,6 +66,7 @@ mod specs {
         Singlestore,
         Oracle,
         Postgres,
+        Yarn,
         Other,
     }
 
@@ -81,6 +83,13 @@ mod specs {
         pub v: u32,
         #[serde(default)]
         pub datasets: Vec<FreshnessDataset>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct JobHealthSpec {
+        pub v: u32,
+        #[serde(default)]
+        pub monitors: Vec<JobMonitor>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +125,19 @@ mod specs {
 
     fn default_poll_every() -> String {
         "60s".to_string()
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct JobMonitor {
+        pub service_id: String,
+        #[serde(default)]
+        pub selectors: BTreeMap<String, String>,
+        #[serde(default = "default_job_poll_every")]
+        pub poll_every: String,
+    }
+
+    fn default_job_poll_every() -> String {
+        "30s".to_string()
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +240,16 @@ mod specs {
         }
     }
 
+    impl JobHealthSpec {
+        pub fn validate(&self, topology: &TopologySpec) -> anyhow::Result<()> {
+            anyhow::ensure!(self.v == 1, "unsupported job spec version {}", self.v);
+            for monitor in &self.monitors {
+                monitor.validate(topology)?;
+            }
+            Ok(())
+        }
+    }
+
     impl FreshnessDataset {
         fn validate(&self, topology: &TopologySpec) -> anyhow::Result<()> {
             anyhow::ensure!(!self.id.trim().is_empty(), "dataset id missing");
@@ -252,6 +284,29 @@ mod specs {
             parse_duration(&self.poll_every).unwrap_or_else(|_| Duration::from_secs(60))
         }
     }
+
+    impl JobMonitor {
+        fn validate(&self, topology: &TopologySpec) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                topology
+                    .nodes
+                    .iter()
+                    .flat_map(|n| n.services.iter())
+                    .any(|svc| svc.id == self.service_id),
+                "job monitor references unknown service {}",
+                self.service_id
+            );
+            anyhow::ensure!(
+                parse_duration(&self.poll_every)? >= Duration::from_secs(10),
+                "job monitor poll interval must be >=10s"
+            );
+            Ok(())
+        }
+
+        pub fn poll_interval(&self) -> Duration {
+            parse_duration(&self.poll_every).unwrap_or_else(|_| Duration::from_secs(30))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,6 +329,27 @@ pub struct DatasetFreshnessRecord {
     pub max_ts: DateTime<Utc>,
     pub lag_s: i64,
     pub rowcount: i64,
+    pub status: String,
+    pub reason: Option<String>,
+    pub last_change_ts: DateTime<Utc>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YarnAppRecord {
+    pub ts: DateTime<Utc>,
+    pub app_id: String,
+    pub name: String,
+    pub user: String,
+    pub queue: String,
+    pub app_type: String,
+    pub state: String,
+    pub final_status: String,
+    pub started_ts: Option<DateTime<Utc>>,
+    pub finished_ts: Option<DateTime<Utc>>,
+    pub duration_s: i64,
+    pub wait_s: i64,
     pub status: String,
     pub reason: Option<String>,
     pub last_change_ts: DateTime<Utc>,
@@ -317,6 +393,8 @@ pub struct RuntimeOptions {
     pub rules_path: PathBuf,
     pub freshness_path: PathBuf,
     pub freshness_fixtures: Option<PathBuf>,
+    pub jobs_path: PathBuf,
+    pub yarn_fixtures: Option<PathBuf>,
     pub duckdb_path: PathBuf,
     pub profile: String,
     pub rss_limit_mb: u64,
@@ -330,6 +408,8 @@ pub trait Storage: Send + Sync + 'static {
     async fn insert_dataset_freshness(&self, record: &DatasetFreshnessRecord)
         -> anyhow::Result<()>;
     async fn upsert_dataset_latest(&self, record: &DatasetFreshnessRecord) -> anyhow::Result<()>;
+    async fn insert_yarn_apps(&self, records: &[YarnAppRecord]) -> anyhow::Result<()>;
+    async fn upsert_yarn_latest(&self, record: &YarnAppRecord) -> anyhow::Result<()>;
 }
 
 #[derive(Debug, Clone)]
@@ -337,6 +417,7 @@ pub struct SpecBundle {
     pub topology: TopologySpec,
     pub rules: RulesSpec,
     pub freshness: specs::FreshnessSpec,
+    pub jobs: specs::JobHealthSpec,
     pub version_id: Uuid,
     pub loaded_at: DateTime<Utc>,
 }
@@ -346,20 +427,25 @@ impl SpecBundle {
         topo_path: &Path,
         rules_path: &Path,
         freshness_path: &Path,
+        jobs_path: &Path,
     ) -> anyhow::Result<Self> {
         let topo_data = fs::read_to_string(topo_path)?;
         let rules_data = fs::read_to_string(rules_path)?;
         let freshness_data = fs::read_to_string(freshness_path)?;
+        let jobs_data = fs::read_to_string(jobs_path)?;
         let topology: TopologySpec = serde_yaml::from_str(&topo_data)?;
         topology.validate()?;
         let rules: RulesSpec = serde_yaml::from_str(&rules_data)?;
         rules.validate()?;
         let freshness: specs::FreshnessSpec = serde_yaml::from_str(&freshness_data)?;
         freshness.validate(&topology)?;
+        let jobs: specs::JobHealthSpec = serde_yaml::from_str(&jobs_data)?;
+        jobs.validate(&topology)?;
         Ok(Self {
             topology,
             rules,
             freshness,
+            jobs,
             version_id: Uuid::new_v4(),
             loaded_at: Utc::now(),
         })
@@ -385,6 +471,10 @@ impl RuntimeHandle {
         self.inner.record_dataset(record);
     }
 
+    pub fn record_yarn(&self, record: YarnAppRecord) {
+        self.inner.record_yarn(record);
+    }
+
     pub fn specs(&self) -> SpecBundle {
         self.inner.specs.read().clone()
     }
@@ -395,6 +485,10 @@ impl RuntimeHandle {
 
     pub fn dropped_count(&self) -> usize {
         self.inner.dropped_count.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped_jobs(&self) -> usize {
+        self.inner.dropped_jobs.load(Ordering::Relaxed)
     }
 
     pub fn request_reload(&self) {
@@ -410,6 +504,7 @@ pub enum RuntimeEvent {
     MetricArrived(MetricPoint),
     AnomalyTriggered(AnomalyEvent),
     DatasetFreshness(DatasetFreshnessRecord),
+    YarnApp(YarnAppRecord),
 }
 
 struct RuntimeInner {
@@ -418,6 +513,8 @@ struct RuntimeInner {
     metrics: Mutex<HashMap<String, VecDeque<MetricPoint>>>,
     endpoints: Mutex<HashMap<String, EndpointHealthRecord>>,
     dropped_count: Arc<AtomicUsize>,
+    job_events: Mutex<HashMap<String, VecDeque<YarnAppRecord>>>,
+    dropped_jobs: Arc<AtomicUsize>,
     event_tx: broadcast::Sender<RuntimeEvent>,
     anomaly_engine: Mutex<AnomalyEngine>,
     rss_limit_mb: u64,
@@ -499,6 +596,36 @@ impl RuntimeInner {
         });
     }
 
+    fn record_yarn(&self, record: YarnAppRecord) {
+        if let Err(err) = self.event_tx.send(RuntimeEvent::YarnApp(record.clone())) {
+            debug!(error = %err, "yarn app broadcast failed");
+        }
+        {
+            let mut guard = self.job_events.lock();
+            let buf = guard
+                .entry(record.queue.clone())
+                .or_insert_with(VecDeque::new);
+            buf.push_back(record.clone());
+            const LIMIT: usize = 10_000;
+            while buf.len() > LIMIT {
+                buf.pop_front();
+                self.dropped_jobs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let storage = Arc::clone(&self.storage);
+        tokio::spawn(async move {
+            if let Err(err) = storage
+                .insert_yarn_apps(std::slice::from_ref(&record))
+                .await
+            {
+                warn!(error = %err, "failed to persist yarn apps");
+            }
+            if let Err(err) = storage.upsert_yarn_latest(&record).await {
+                warn!(error = %err, "failed to upsert yarn latest");
+            }
+        });
+    }
+
     fn set_anomaly_rules(&self, configs: Vec<AnomalyRuleConfig>) {
         *self.anomaly_engine.lock() = AnomalyEngine::new(&configs);
     }
@@ -522,12 +649,18 @@ pub struct Runtime {
     _reload_tx: mpsc::Sender<()>,
     _tasks: Vec<JoinHandle<()>>,
     _dataset_supervisor: Arc<DatasetSupervisor>,
+    _job_supervisor: Arc<JobSupervisor>,
 }
 
 impl Runtime {
     pub async fn start(opts: RuntimeOptions, storage: Arc<dyn Storage>) -> anyhow::Result<Self> {
         storage.init().await?;
-        let specs = SpecBundle::load(&opts.topology_path, &opts.rules_path, &opts.freshness_path)?;
+        let specs = SpecBundle::load(
+            &opts.topology_path,
+            &opts.rules_path,
+            &opts.freshness_path,
+            &opts.jobs_path,
+        )?;
         let anomaly_configs = AnomalyRuleConfig::from_specs(&specs.rules.anomalies)?;
         let (event_tx, _) = broadcast::channel(1024);
         let inner = RuntimeInner {
@@ -536,6 +669,8 @@ impl Runtime {
             metrics: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
             dropped_count: Arc::new(AtomicUsize::new(0)),
+            job_events: Mutex::new(HashMap::new()),
+            dropped_jobs: Arc::new(AtomicUsize::new(0)),
             event_tx,
             anomaly_engine: Mutex::new(AnomalyEngine::new(&anomaly_configs)),
             rss_limit_mb: opts.rss_limit_mb,
@@ -553,6 +688,7 @@ impl Runtime {
         watcher.watch(&opts.topology_path, RecursiveMode::NonRecursive)?;
         watcher.watch(&opts.rules_path, RecursiveMode::NonRecursive)?;
         watcher.watch(&opts.freshness_path, RecursiveMode::NonRecursive)?;
+        watcher.watch(&opts.jobs_path, RecursiveMode::NonRecursive)?;
 
         let fixture_path = opts
             .freshness_fixtures
@@ -568,25 +704,42 @@ impl Runtime {
             specs.freshness.datasets.clone(),
             build_threshold_map(&specs.rules.thresholds),
         );
+        let yarn_fixture_path = opts
+            .yarn_fixtures
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("configs/examples/yarn.fixtures.yaml"));
+        let yarn_provider: Arc<dyn YarnProvider> =
+            Arc::new(MockYarnConnector::from_path(&yarn_fixture_path)?);
+        let job_supervisor = Arc::new(JobSupervisor::new(handle.clone(), yarn_provider));
+        job_supervisor.apply(
+            specs.jobs.monitors.clone(),
+            build_job_thresholds(&specs.rules.thresholds),
+        );
 
         let runtime_handle = handle.clone();
         let storage_clone = Arc::clone(&storage);
-        let supervisor_for_reload = dataset_supervisor.clone();
+        let dataset_for_reload = dataset_supervisor.clone();
+        let jobs_for_reload = job_supervisor.clone();
         let reload_task = tokio::spawn(async move {
             while let Some(_) = reload_rx.recv().await {
                 match SpecBundle::load(
                     &watcher_opts.topology_path,
                     &watcher_opts.rules_path,
                     &watcher_opts.freshness_path,
+                    &watcher_opts.jobs_path,
                 ) {
                     Ok(bundle) => {
                         match AnomalyRuleConfig::from_specs(&bundle.rules.anomalies) {
                             Ok(configs) => runtime_handle.inner.set_anomaly_rules(configs),
                             Err(err) => warn!(error = %err, "failed to rebuild anomaly rules"),
                         }
-                        supervisor_for_reload.apply(
+                        dataset_for_reload.apply(
                             bundle.freshness.datasets.clone(),
                             build_threshold_map(&bundle.rules.thresholds),
+                        );
+                        jobs_for_reload.apply(
+                            bundle.jobs.monitors.clone(),
+                            build_job_thresholds(&bundle.rules.thresholds),
                         );
                         *runtime_handle.inner.specs.write() = bundle.clone();
                         let _ = runtime_handle
@@ -613,6 +766,7 @@ impl Runtime {
             _reload_tx: reload_tx,
             _tasks: tasks,
             _dataset_supervisor: dataset_supervisor,
+            _job_supervisor: job_supervisor,
         })
     }
 
@@ -748,6 +902,323 @@ impl Drop for DatasetSupervisor {
     }
 }
 
+struct JobSupervisor {
+    handle: RuntimeHandle,
+    provider: Arc<dyn YarnProvider>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    states: Arc<Mutex<HashMap<String, JobLoopCache>>>,
+    semaphore: Arc<Semaphore>,
+}
+
+impl JobSupervisor {
+    fn new(handle: RuntimeHandle, provider: Arc<dyn YarnProvider>) -> Self {
+        Self {
+            handle,
+            provider,
+            tasks: Mutex::new(Vec::new()),
+            states: Arc::new(Mutex::new(HashMap::new())),
+            semaphore: Arc::new(Semaphore::new(8)),
+        }
+    }
+
+    fn apply(&self, monitors: Vec<JobMonitor>, thresholds: Vec<JobThresholdConfig>) {
+        self.stop_all();
+        let active: HashSet<String> = monitors.iter().map(job_monitor_key).collect();
+        {
+            let mut guard = self.states.lock();
+            guard.retain(|key, _| active.contains(key));
+        }
+        let mut handles = Vec::new();
+        for monitor in monitors {
+            let key = job_monitor_key(&monitor);
+            let initial_state = {
+                let guard = self.states.lock();
+                guard.get(&key).cloned().unwrap_or_default()
+            };
+            let handle = self.handle.clone();
+            let provider = self.provider.clone();
+            let states = self.states.clone();
+            let semaphore = self.semaphore.clone();
+            let thresholds_clone = thresholds.clone();
+            handles.push(tokio::spawn(async move {
+                run_job_loop(
+                    key,
+                    monitor,
+                    initial_state,
+                    handle,
+                    provider,
+                    states,
+                    semaphore,
+                    thresholds_clone,
+                )
+                .await;
+            }));
+        }
+        *self.tasks.lock() = handles;
+    }
+
+    fn stop_all(&self) {
+        let mut guard = self.tasks.lock();
+        for task in guard.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct JobLoopCache {
+    statuses: HashMap<String, JobStatusTracker>,
+    streaks: HashMap<String, i64>,
+}
+
+#[derive(Clone)]
+struct JobStatusTracker {
+    last_status: String,
+    last_change: DateTime<Utc>,
+}
+
+fn job_monitor_key(monitor: &JobMonitor) -> String {
+    let mut parts: Vec<String> = monitor
+        .selectors
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, v))
+        .collect();
+    parts.sort();
+    format!("{}::{}", monitor.service_id, parts.join(","))
+}
+
+async fn run_job_loop(
+    key: String,
+    monitor: JobMonitor,
+    mut cache: JobLoopCache,
+    handle: RuntimeHandle,
+    provider: Arc<dyn YarnProvider>,
+    states: Arc<Mutex<HashMap<String, JobLoopCache>>>,
+    semaphore: Arc<Semaphore>,
+    thresholds: Vec<JobThresholdConfig>,
+) {
+    let poll_interval = monitor.poll_interval();
+    let base_sleep = TokioDuration::from_secs(std::cmp::max(1, poll_interval.as_secs()));
+    let mut next_sleep = base_sleep;
+    let mut consecutive_failures = 0usize;
+    loop {
+        let now = Utc::now();
+        let fetch_result = {
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("semaphore closed");
+            let result = provider.fetch_apps(&monitor.service_id, &monitor.selectors);
+            drop(permit);
+            result
+        };
+        match fetch_result {
+            Ok(apps) => {
+                consecutive_failures = 0;
+                next_sleep = base_sleep;
+                let mut records = Vec::new();
+                for app in apps {
+                    let mut record = build_yarn_record(now, &monitor, &app);
+                    let streak_key = format!("{}::{}", record.name, record.user);
+                    let streak_entry = cache.streaks.entry(streak_key).or_insert(0);
+                    if is_failure_state(&record) {
+                        *streak_entry += 1;
+                    } else if record.final_status.eq_ignore_ascii_case("SUCCEEDED") {
+                        *streak_entry = 0;
+                    }
+                    let failure_streak = *streak_entry;
+                    let (base_status, base_reason) = default_job_status(&record);
+                    let (status, reason) = evaluate_job_status(
+                        &record,
+                        base_status,
+                        base_reason,
+                        failure_streak,
+                        &thresholds,
+                    );
+                    let tracker =
+                        cache
+                            .statuses
+                            .entry(record.app_id.clone())
+                            .or_insert(JobStatusTracker {
+                                last_status: "green".into(),
+                                last_change: now,
+                            });
+                    if status != tracker.last_status {
+                        tracker.last_status = status.clone();
+                        tracker.last_change = now;
+                    }
+                    record.status = status;
+                    record.reason = reason;
+                    record.last_change_ts = tracker.last_change;
+                    records.push(record);
+                }
+                for record in records {
+                    handle.record_yarn(record);
+                }
+            }
+            Err(err) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let record = YarnAppRecord {
+                    ts: now,
+                    app_id: format!("{}::error", key),
+                    name: "monitor".into(),
+                    user: "".into(),
+                    queue: monitor
+                        .selectors
+                        .get("queue")
+                        .cloned()
+                        .unwrap_or_else(|| "default".into()),
+                    app_type: monitor
+                        .selectors
+                        .get("appType")
+                        .cloned()
+                        .unwrap_or_else(|| "spark".into()),
+                    state: "UNKNOWN".into(),
+                    final_status: "UNKNOWN".into(),
+                    started_ts: None,
+                    finished_ts: None,
+                    duration_s: 0,
+                    wait_s: 0,
+                    status: "unknown".into(),
+                    reason: Some(err.to_string()),
+                    last_change_ts: now,
+                    tags: monitor.selectors.clone(),
+                };
+                if let Some(tracker) = cache.statuses.get_mut(&record.app_id) {
+                    tracker.last_status = "unknown".into();
+                    tracker.last_change = now;
+                } else {
+                    cache.statuses.insert(
+                        record.app_id.clone(),
+                        JobStatusTracker {
+                            last_status: "unknown".into(),
+                            last_change: now,
+                        },
+                    );
+                }
+                handle.record_yarn(record);
+                if consecutive_failures >= 3 {
+                    let scaled = base_sleep.mul_f64(4.0);
+                    let cap = TokioDuration::from_secs(600);
+                    next_sleep = std::cmp::min(cap, scaled);
+                }
+            }
+        }
+        {
+            let mut guard = states.lock();
+            guard.insert(key.clone(), cache.clone());
+        }
+        sleep(next_sleep).await;
+    }
+}
+
+fn build_yarn_record(
+    now: DateTime<Utc>,
+    monitor: &JobMonitor,
+    app: &ma_connector_yarn::YarnApp,
+) -> YarnAppRecord {
+    let duration_s = compute_duration(app.started_ts, app.finished_ts, now);
+    let wait_s = compute_wait(app.submitted_ts, app.started_ts);
+    YarnAppRecord {
+        ts: now,
+        app_id: app.app_id.clone(),
+        name: app.name.clone(),
+        user: app.user.clone(),
+        queue: app.queue.clone(),
+        app_type: app.application_type.clone(),
+        state: app.state.clone(),
+        final_status: app.final_status.clone(),
+        started_ts: app.started_ts,
+        finished_ts: app.finished_ts,
+        duration_s,
+        wait_s,
+        status: "green".into(),
+        reason: None,
+        last_change_ts: now,
+        tags: monitor.selectors.clone(),
+    }
+}
+
+fn compute_duration(
+    started: Option<DateTime<Utc>>,
+    finished: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> i64 {
+    match started {
+        Some(start) => {
+            let end = finished.unwrap_or(now);
+            (end - start).num_seconds().max(0)
+        }
+        None => 0,
+    }
+}
+
+fn compute_wait(submitted: Option<DateTime<Utc>>, started: Option<DateTime<Utc>>) -> i64 {
+    match (submitted, started) {
+        (Some(sub), Some(start)) => (start - sub).num_seconds().max(0),
+        _ => 0,
+    }
+}
+
+fn is_failure_state(record: &YarnAppRecord) -> bool {
+    record.final_status.eq_ignore_ascii_case("FAILED")
+        || record.state.eq_ignore_ascii_case("FAILED")
+}
+
+fn default_job_status(record: &YarnAppRecord) -> (String, Option<String>) {
+    if is_failure_state(record) {
+        ("red".into(), Some("job_failed".into()))
+    } else {
+        ("green".into(), None)
+    }
+}
+
+fn evaluate_job_status(
+    record: &YarnAppRecord,
+    base_status: String,
+    base_reason: Option<String>,
+    failure_streak: i64,
+    configs: &[JobThresholdConfig],
+) -> (String, Option<String>) {
+    let mut status = base_status;
+    let mut reason = base_reason;
+    for sev in [Severity::Critical, Severity::Warning, Severity::Info] {
+        if let Some(cfg) = configs
+            .iter()
+            .find(|cfg| cfg.severity == sev && threshold_matches(record, cfg))
+        {
+            let value = match cfg.metric {
+                JobThresholdMetric::WaitSeconds => record.wait_s,
+                JobThresholdMetric::FailureStreak => failure_streak,
+            };
+            if value > cfg.limit {
+                status = match sev {
+                    Severity::Critical => "red".into(),
+                    _ => "yellow".into(),
+                };
+                reason = Some(match cfg.metric {
+                    JobThresholdMetric::WaitSeconds => format!("wait_s>{}", cfg.limit),
+                    JobThresholdMetric::FailureStreak => format!("failure_streak>{}", cfg.limit),
+                });
+                break;
+            }
+        }
+    }
+    (status, reason)
+}
+
+fn threshold_matches(record: &YarnAppRecord, cfg: &JobThresholdConfig) -> bool {
+    cfg.matchers.iter().all(|(k, v)| match k.as_str() {
+        "queue" => &record.queue == v,
+        "appType" => &record.app_type == v,
+        "user" => &record.user == v,
+        "state" => &record.state == v,
+        "finalStatus" => &record.final_status == v,
+        _ => true,
+    })
+}
+
 #[derive(Clone)]
 struct ThresholdRuleConfig {
     severity: Severity,
@@ -794,6 +1265,40 @@ fn evaluate_status(lag_s: i64, configs: &[ThresholdRuleConfig]) -> String {
         }
     }
     "green".into()
+}
+
+#[derive(Clone)]
+struct JobThresholdConfig {
+    severity: Severity,
+    limit: i64,
+    metric: JobThresholdMetric,
+    matchers: BTreeMap<String, String>,
+}
+
+#[derive(Clone)]
+enum JobThresholdMetric {
+    WaitSeconds,
+    FailureStreak,
+}
+
+fn build_job_thresholds(rules: &[specs::ThresholdRule]) -> Vec<JobThresholdConfig> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            let metric = match rule.metric.as_str() {
+                "wait_s" => JobThresholdMetric::WaitSeconds,
+                "failure_streak" => JobThresholdMetric::FailureStreak,
+                _ => return None,
+            };
+            let limit = parse_rule_limit(&rule.rule)?;
+            Some(JobThresholdConfig {
+                severity: rule.severity.clone(),
+                limit,
+                metric,
+                matchers: rule.match_.clone(),
+            })
+        })
+        .collect()
 }
 
 mod anomaly {

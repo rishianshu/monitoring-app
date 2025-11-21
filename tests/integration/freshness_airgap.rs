@@ -27,7 +27,8 @@ datasets:
     poll_every: 15s
 "#,
     );
-    let err = SpecBundle::load(&env.topology, &env.rules, &env.freshness).expect_err("spec");
+    let err =
+        SpecBundle::load(&env.topology, &env.rules, &env.freshness, &env.jobs).expect_err("spec");
     assert!(err.to_string().contains("unknown service"));
     Ok(())
 }

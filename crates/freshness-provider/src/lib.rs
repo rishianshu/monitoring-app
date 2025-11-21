@@ -59,6 +59,7 @@ impl FreshnessProvider for MockFreshnessProvider {
 
 #[derive(Debug, Deserialize)]
 struct FixtureFile {
+    #[allow(dead_code)]
     v: u32,
     datasets: Vec<FixtureDataset>,
 }

@@ -9,3 +9,6 @@ nodes:
       - id: svc-singlestore
         kind: singlestore
         endpoint: jdbc:mysql://mem-agg-01:3306/app
+      - id: svc-yarn
+        kind: yarn
+        endpoint: http://rm-01:8088/ws/v1

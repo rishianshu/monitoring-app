@@ -886,6 +886,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ma-connector-yarn"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_yaml",
+]
+
+[[package]]
 name = "ma-core"
 version = "0.1.0"
 dependencies = [
@@ -896,6 +907,7 @@ dependencies = [
  "dashmap",
  "futures",
  "humantime",
+ "ma-connector-yarn",
  "ma-freshness-provider",
  "metrics",
  "notify",

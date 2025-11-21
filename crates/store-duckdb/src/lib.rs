@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
-use ma_core::{DatasetFreshnessRecord, EndpointHealthRecord, MetricPoint, Storage};
+use ma_core::{DatasetFreshnessRecord, EndpointHealthRecord, MetricPoint, Storage, YarnAppRecord};
 use parking_lot::Mutex;
 use std::fs;
 use std::io::Write;
@@ -91,6 +91,42 @@ CREATE TABLE IF NOT EXISTS dataset_latest (
     max_ts TIMESTAMP,
     lag_s BIGINT,
     rowcount BIGINT,
+    status TEXT,
+    reason TEXT,
+    last_change_ts TIMESTAMP,
+    updated_ts TIMESTAMP,
+    tags JSON
+);
+CREATE TABLE IF NOT EXISTS yarn_apps (
+    ts TIMESTAMP,
+    app_id TEXT,
+    name TEXT,
+    user TEXT,
+    queue TEXT,
+    appType TEXT,
+    state TEXT,
+    finalStatus TEXT,
+    started_ts TIMESTAMP,
+    finished_ts TIMESTAMP,
+    duration_s BIGINT,
+    wait_s BIGINT,
+    status TEXT,
+    reason TEXT,
+    last_change_ts TIMESTAMP,
+    tags JSON
+);
+CREATE TABLE IF NOT EXISTS yarn_latest (
+    app_id TEXT PRIMARY KEY,
+    name TEXT,
+    user TEXT,
+    queue TEXT,
+    appType TEXT,
+    state TEXT,
+    finalStatus TEXT,
+    started_ts TIMESTAMP,
+    finished_ts TIMESTAMP,
+    duration_s BIGINT,
+    wait_s BIGINT,
     status TEXT,
     reason TEXT,
     last_change_ts TIMESTAMP,
@@ -192,6 +228,69 @@ COMMIT;
         sql.push_str("COMMIT;\n");
         self.exec_sql(sql).await
     }
+
+    async fn insert_yarn_apps(&self, records: &[YarnAppRecord]) -> anyhow::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut sql = String::from("BEGIN TRANSACTION;\n");
+        for record in records {
+            sql.push_str(&format!(
+                "INSERT INTO yarn_apps (ts, app_id, name, user, queue, appType, state, finalStatus, started_ts, finished_ts, duration_s, wait_s, status, reason, last_change_ts, tags) VALUES ('{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', {}, {}, {}, {}, '{}', {}, '{}', '{}');\n",
+                fmt_ts(record.ts),
+                escape(&record.app_id),
+                escape(&record.name),
+                escape(&record.user),
+                escape(&record.queue),
+                escape(&record.app_type),
+                escape(&record.state),
+                escape(&record.final_status),
+                fmt_opt_ts(record.started_ts),
+                fmt_opt_ts(record.finished_ts),
+                record.duration_s,
+                record.wait_s,
+                escape(&record.status),
+                record
+                    .reason
+                    .as_ref()
+                    .map(|r| format!("'{}'", escape(r)))
+                    .unwrap_or_else(|| "NULL".to_string()),
+                fmt_ts(record.last_change_ts),
+                escape(&serde_json::to_string(&record.tags)?),
+            ));
+        }
+        sql.push_str("COMMIT;\n");
+        self.exec_sql(sql).await
+    }
+
+    async fn upsert_yarn_latest(&self, record: &YarnAppRecord) -> anyhow::Result<()> {
+        let mut sql = String::from("BEGIN TRANSACTION;\n");
+        sql.push_str(&format!(
+            "INSERT INTO yarn_latest (app_id, name, user, queue, appType, state, finalStatus, started_ts, finished_ts, duration_s, wait_s, status, reason, last_change_ts, updated_ts, tags) VALUES ('{}', '{}', '{}', '{}', '{}', '{}', '{}', {}, {}, {}, {}, '{}', {}, '{}', '{}', '{}') ON CONFLICT(app_id) DO UPDATE SET name=excluded.name, user=excluded.user, queue=excluded.queue, appType=excluded.appType, state=excluded.state, finalStatus=excluded.finalStatus, started_ts=excluded.started_ts, finished_ts=excluded.finished_ts, duration_s=excluded.duration_s, wait_s=excluded.wait_s, status=excluded.status, reason=excluded.reason, last_change_ts=excluded.last_change_ts, updated_ts=excluded.updated_ts, tags=excluded.tags;\n",
+            escape(&record.app_id),
+            escape(&record.name),
+            escape(&record.user),
+            escape(&record.queue),
+            escape(&record.app_type),
+            escape(&record.state),
+            escape(&record.final_status),
+            fmt_opt_ts(record.started_ts),
+            fmt_opt_ts(record.finished_ts),
+            record.duration_s,
+            record.wait_s,
+            escape(&record.status),
+            record
+                .reason
+                .as_ref()
+                .map(|r| format!("'{}'", escape(r)))
+                .unwrap_or_else(|| "NULL".to_string()),
+            fmt_ts(record.last_change_ts),
+            fmt_ts(record.ts),
+            escape(&serde_json::to_string(&record.tags)?),
+        ));
+        sql.push_str("COMMIT;\n");
+        self.exec_sql(sql).await
+    }
 }
 
 struct CliSession {
@@ -246,6 +345,11 @@ fn escape(val: &str) -> String {
 
 fn fmt_ts(ts: DateTime<Utc>) -> String {
     ts.to_rfc3339()
+}
+
+fn fmt_opt_ts(ts: Option<DateTime<Utc>>) -> String {
+    ts.map(|val| format!("'{}'", fmt_ts(val)))
+        .unwrap_or_else(|| "NULL".to_string())
 }
 
 fn ensure_cli_available() -> anyhow::Result<()> {

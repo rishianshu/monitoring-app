@@ -1,0 +1,9 @@
+- 2025-11-20T07:06:33Z — run started
+- 2025-11-20T07:39:56Z | done: bootstrapped JobHealth spec+runtime plumbing (new provider, DuckDB tables, CLI args) and added TUI skeleton | next: finish job supervisor + CLI/TUI polish and add AC integration tests | risks: large remaining scope/tests
+- 2025-11-20T09:55:01Z | done: added JobHealth env helpers plus yarn_boot & yarn_ingest tests exercising spec load + sampler writes | next: cover CLI/TUI/rules/perf/hot-reload/airgap/backpressure/resilience ACs | risks: test explosion/time
+- 2025-11-20T10:34:23Z | done: implemented yarn_cli + yarn_ingest tests and CLI helper tweaks | next: build TUI/rules/perf/hot-reload/airgap/backpressure/resilience suites | risks: time vs AC coverage
+- 2025-11-20T12:14:46Z | done: added TUI helper + yarn_tui/rules/perf/hot_reload integration suites and got them passing | next: cover airgap/backpressure/resilience + remaining wiring | risks: remaining ACs still unimplemented, airgap harness TBD
+- 2025-11-20T12:39:37Z | done: fixed integration fixture path, ran full `cargo test` to verify entire suite incl. yarn_* | next: continue runtime polish/docs to close slug | risks: lingering warnings (unused_mut) + docs still pending
+- 2025-11-20T12:47:24Z | done: cleaned warnings (core + test harness) and reran yarn_rules to verify | next: finish docs/CLI polish + prep final handoff | risks: docs/README updates still outstanding
+- 2025-11-20T12:48:53Z | done: refreshed README with jobs spec + CLI/TUI instructions | next: prep final acceptance summary + ensure docs/specs cross-link | risks: still need final wrap-up narrative
+- 2025-11-20T12:52:54Z | done: ran make ci-check (workspace tests all green) | next: final acceptance summary + wrap slug artifacts | risks: none (ci-check green)

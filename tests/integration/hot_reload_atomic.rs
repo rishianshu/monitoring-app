@@ -8,6 +8,7 @@ fn invalid_specs_rejected_valid_applied() {
     let topo = tmp.path().join("topology.yaml");
     let rules = tmp.path().join("rules.yaml");
     let freshness = tmp.path().join("freshness.yaml");
+    let jobs = tmp.path().join("jobs.yaml");
     fs::write(
         &topo,
         r#"v: 1
@@ -35,7 +36,8 @@ datasets: []
 "#,
     )
     .unwrap();
-    SpecBundle::load(&topo, &rules, &freshness).expect("valid load");
+    fs::write(&jobs, "v: 1\nmonitors: []\n").unwrap();
+    SpecBundle::load(&topo, &rules, &freshness, &jobs).expect("valid load");
     fs::write(&topo, "v: 1\nnodes: []\n").unwrap();
-    assert!(SpecBundle::load(&topo, &rules, &freshness).is_err());
+    assert!(SpecBundle::load(&topo, &rules, &freshness, &jobs).is_err());
 }

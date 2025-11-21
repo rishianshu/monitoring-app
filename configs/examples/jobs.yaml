@@ -1,0 +1,7 @@
+v: 1
+monitors:
+  - service_id: svc-yarn
+    selectors:
+      queue: root.default
+      appType: spark
+    poll_every: 30s

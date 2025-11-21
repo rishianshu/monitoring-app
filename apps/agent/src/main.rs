@@ -27,6 +27,10 @@ struct Cli {
     freshness: PathBuf,
     #[arg(long)]
     freshness_fixtures: Option<PathBuf>,
+    #[arg(long, default_value = "configs/jobs.yaml")]
+    jobs: PathBuf,
+    #[arg(long)]
+    yarn_fixtures: Option<PathBuf>,
     #[arg(long, default_value = "monitoring.duckdb")]
     duckdb: PathBuf,
     #[arg(long, default_value = "tiny")]
@@ -54,12 +58,33 @@ enum CliCommand {
 enum OpsCommand {
     /// Show dataset freshness summary
     Freshness(FreshnessArgs),
+    /// Inspect YARN jobs
+    #[command(subcommand)]
+    Yarn(YarnCommand),
 }
 
 #[derive(Args, Debug, Clone)]
 struct FreshnessArgs {
     #[arg(long)]
     dataset: Option<String>,
+    #[arg(long, default_value = "15m")]
+    since: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum YarnCommand {
+    /// Show YARN job summary
+    Jobs(YarnArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+struct YarnArgs {
+    #[arg(long)]
+    state: Option<String>,
+    #[arg(long)]
+    queue: Option<String>,
     #[arg(long, default_value = "15m")]
     since: String,
     #[arg(long)]
@@ -78,17 +103,17 @@ async fn main() -> anyhow::Result<()> {
     match cli.command.clone().unwrap_or(CliCommand::Status) {
         CliCommand::Status => run_status(&cli).await,
         CliCommand::TopoLoad { path } => {
-            SpecBundle::load(&path, &cli.rules, &cli.freshness)?;
+            SpecBundle::load(&path, &cli.rules, &cli.freshness, &cli.jobs)?;
             println!("Topology validated ({}).", path.display());
             Ok(())
         }
         CliCommand::RulesLoad { path } => {
-            SpecBundle::load(&cli.topology, &path, &cli.freshness)?;
+            SpecBundle::load(&cli.topology, &path, &cli.freshness, &cli.jobs)?;
             println!("Rules validated ({}).", path.display());
             Ok(())
         }
         CliCommand::Explain { query } => {
-            let bundle = SpecBundle::load(&cli.topology, &cli.rules, &cli.freshness)?;
+            let bundle = SpecBundle::load(&cli.topology, &cli.rules, &cli.freshness, &cli.jobs)?;
             println!(
                 "Explain {}: version {} loaded {}",
                 query, bundle.version_id, bundle.loaded_at
@@ -97,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
         }
         CliCommand::Ops(op) => match op {
             OpsCommand::Freshness(args) => run_ops_freshness(&cli, args).await,
+            OpsCommand::Yarn(YarnCommand::Jobs(args)) => run_ops_yarn_jobs(&cli, args).await,
         },
     }
 }
@@ -109,6 +135,8 @@ async fn run_status(cli: &Cli) -> anyhow::Result<()> {
             rules_path: cli.rules.clone(),
             freshness_path: cli.freshness.clone(),
             freshness_fixtures: cli.freshness_fixtures.clone(),
+            jobs_path: cli.jobs.clone(),
+            yarn_fixtures: cli.yarn_fixtures.clone(),
             duckdb_path: cli.duckdb.clone(),
             profile: cli.profile.clone(),
             rss_limit_mb: 2500,
@@ -150,6 +178,24 @@ async fn run_ops_freshness(cli: &Cli, args: FreshnessArgs) -> anyhow::Result<()>
     Ok(())
 }
 
+async fn run_ops_yarn_jobs(cli: &Cli, args: YarnArgs) -> anyhow::Result<()> {
+    let window = parse_duration(&args.since)
+        .with_context(|| format!("invalid --since duration '{}'", args.since))?;
+    let rows = query_yarn_rows(
+        cli.duckdb.clone(),
+        args.state.clone(),
+        args.queue.clone(),
+        window,
+    )
+    .await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        print_yarn_table(&rows);
+    }
+    Ok(())
+}
+
 async fn query_freshness_rows(
     duckdb_path: PathBuf,
     dataset: Option<String>,
@@ -176,6 +222,43 @@ fn build_freshness_query(dataset: Option<&str>, window: Duration) -> anyhow::Res
         query.push_str(&format!(" AND dataset_id = '{}'", escape_sql(ds)));
     }
     query.push_str(" ORDER BY lag_s DESC");
+    Ok(query)
+}
+
+async fn query_yarn_rows(
+    duckdb_path: PathBuf,
+    state: Option<String>,
+    queue: Option<String>,
+    window: Duration,
+) -> anyhow::Result<Vec<YarnCliRow>> {
+    let rows = task::spawn_blocking(move || {
+        let sql = build_yarn_query(state.as_deref(), queue.as_deref(), window)?;
+        let raw = run_duckdb_query(&duckdb_path, &sql)?;
+        parse_yarn_rows(&raw)
+    })
+    .await??;
+    Ok(rows)
+}
+
+fn build_yarn_query(
+    state: Option<&str>,
+    queue: Option<&str>,
+    window: Duration,
+) -> anyhow::Result<String> {
+    let chrono_window = ChronoDuration::from_std(window)
+        .with_context(|| format!("window {}s exceeds chrono bounds", window.as_secs()))?;
+    let cutoff = (Utc::now() - chrono_window).to_rfc3339();
+    let mut query = format!(
+        "SELECT app_id, name, user, queue, appType, state, finalStatus, duration_s, wait_s, status, COALESCE(reason, '') AS reason, COALESCE(strftime(started_ts, '%Y-%m-%dT%H:%M:%SZ'), '') AS started_ts, COALESCE(strftime(finished_ts, '%Y-%m-%dT%H:%M:%SZ'), '') AS finished_ts, COALESCE(strftime(last_change_ts, '%Y-%m-%dT%H:%M:%SZ'), '') AS last_change_ts FROM yarn_latest WHERE updated_ts >= TIMESTAMP '{}'",
+        cutoff
+    );
+    if let Some(s) = state {
+        query.push_str(&format!(" AND state = '{}'", escape_sql(s)));
+    }
+    if let Some(q) = queue {
+        query.push_str(&format!(" AND queue = '{}'", escape_sql(q)));
+    }
+    query.push_str(" ORDER BY status DESC, wait_s DESC");
     Ok(query)
 }
 
@@ -262,6 +345,115 @@ fn print_freshness_table(rows: &[FreshnessCliRow]) {
             row.lag_s,
             row.status.to_uppercase(),
             row.last_change_ts,
+            row.reason
+        );
+    }
+}
+
+fn parse_yarn_rows(raw: &str) -> anyhow::Result<Vec<YarnCliRow>> {
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: YarnCliRowRaw = serde_json::from_str(trimmed)?;
+        rows.push(parsed.into());
+    }
+    Ok(rows)
+}
+
+#[derive(Debug, Deserialize)]
+struct YarnCliRowRaw {
+    app_id: String,
+    name: String,
+    user: String,
+    queue: String,
+    #[serde(rename = "appType")]
+    app_type: String,
+    state: String,
+    #[serde(rename = "finalStatus")]
+    final_status: String,
+    duration_s: i64,
+    wait_s: i64,
+    status: String,
+    reason: String,
+    started_ts: String,
+    finished_ts: String,
+    last_change_ts: String,
+}
+
+#[derive(Debug, Serialize)]
+struct YarnCliRow {
+    app_id: String,
+    name: String,
+    user: String,
+    queue: String,
+    app_type: String,
+    state: String,
+    final_status: String,
+    duration_s: i64,
+    wait_s: i64,
+    status: String,
+    reason: String,
+    started_ts: String,
+    finished_ts: String,
+    last_change_ts: String,
+}
+
+impl From<YarnCliRowRaw> for YarnCliRow {
+    fn from(value: YarnCliRowRaw) -> Self {
+        Self {
+            app_id: value.app_id,
+            name: value.name,
+            user: value.user,
+            queue: value.queue,
+            app_type: value.app_type,
+            state: value.state,
+            final_status: value.final_status,
+            duration_s: value.duration_s,
+            wait_s: value.wait_s,
+            status: value.status,
+            reason: value.reason,
+            started_ts: value.started_ts,
+            finished_ts: value.finished_ts,
+            last_change_ts: value.last_change_ts,
+        }
+    }
+}
+
+fn print_yarn_table(rows: &[YarnCliRow]) {
+    println!(
+        "{:<18} {:<12} {:<10} {:<10} {:<10} {:<10} {:<8} {:>8} {:>8} {:<10} {}",
+        "app_id",
+        "queue",
+        "user",
+        "appType",
+        "state",
+        "final",
+        "status",
+        "dur_s",
+        "wait_s",
+        "started",
+        "reason"
+    );
+    if rows.is_empty() {
+        println!("(no yarn jobs in window)");
+        return;
+    }
+    for row in rows {
+        println!(
+            "{:<18} {:<12} {:<10} {:<10} {:<10} {:<10} {:<8} {:>8} {:>8} {:<10} {}",
+            row.app_id,
+            row.queue,
+            row.user,
+            row.app_type,
+            row.state,
+            row.final_status,
+            row.status.to_uppercase(),
+            row.duration_s,
+            row.wait_s,
+            row.started_ts,
             row.reason
         );
     }

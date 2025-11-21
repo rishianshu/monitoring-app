@@ -1,16 +1,16 @@
 # STATE SYNC (auto-updated)
 
 ## Focus Feature
-jdbc-dataset-freshness-hive-singlestore-v0-1 (status: success)
+yarn-spark-job-health-v0-1 (status: success)
 
 ## Last Run
-- slug: jdbc-dataset-freshness-hive-singlestore-v0-1
+- slug: yarn-spark-job-health-v0-1
 - status: success
-- duration: ~3h
-- tests: cargo test -p ma-integration-tests --test freshness_{boot,hive,memsql,cli,status,perf,hot_reload,airgap,store_read,failures}
+- duration: ~6h (feature implementation + tests)
+- tests: make ci-check (workspace), cargo test yarn_rules (spot check)
 - commits: 0
-- decisions: 1 (D-0003 mock connectors)
-- next_step: Ready for review/merge; monitor follow-up slugs if needed.
+- decisions: 0
+- next_step: await next prioritized slug from governance queue
 
 ## Global Queue
 TODAY:
@@ -25,3 +25,6 @@ LATER:
 - 2025-11-19 10:41 run blocked (JDBC connector guidance needed)
 - 2025-11-19 10:50 guidance resolved (using mock connectors) — continuing implementation
 - 2025-11-19 19:44 run success (jdbc-dataset-freshness-hive-singlestore-v0-1, freshness integration tests green)
+- 2025-11-20 07:06Z run started (yarn-spark-job-health-v0-1, planning/bootstrap)
+- 2025-11-20 12:30Z run progressing (yarn-spark-job-health-v0-1, AC4–AC10 integration suites added)
+- 2025-11-20 12:53Z run success (yarn-spark-job-health-v0-1, ci-check green)
