@@ -26,3 +26,4 @@ dashmap.workspace = true
 metrics.workspace = true
 ma-freshness-provider = { path = "../freshness-provider" }
 ma-connector-yarn = { path = "../connectors/yarn" }
+ma-connector-jdbc-singlestore-native = { path = "../connectors/jdbc-singlestore-native" }

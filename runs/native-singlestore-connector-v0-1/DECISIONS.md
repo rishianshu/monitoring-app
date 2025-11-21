@@ -1,0 +1,1 @@
+- 2025-11-21: ADR-0004 records the native SingleStore connector posture (connectors.yaml, credential chain, TLS, record/replay) with mock as default and `native-mysql` behind a feature flag.

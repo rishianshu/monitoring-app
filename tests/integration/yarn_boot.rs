@@ -31,7 +31,13 @@ nodes:
         endpoint: http://rm-01:8088/ws/v1
 "#,
     );
-    SpecBundle::load(&env.topology, &env.rules, &env.freshness, &env.jobs)?;
+    SpecBundle::load(
+        &env.topology,
+        &env.rules,
+        &env.freshness,
+        &env.jobs,
+        &env.connectors,
+    )?;
     let ddl_dir = tempdir().expect("ddl tempdir");
     let ddl_db = ddl_dir.path().join("ddl.duckdb");
     apply_schema(&ddl_db)?;

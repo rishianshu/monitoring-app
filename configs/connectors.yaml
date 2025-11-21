@@ -1,0 +1,26 @@
+v: 1
+singlestore:
+  mode: mock
+  native:
+    pool:
+      max_connections: 8
+      connect_timeout: 2s
+      query_timeout: 1500ms
+      jitter_pct: 10
+    credentials:
+      env:
+        dsn_var: S2_DSN
+        user_var: S2_USER
+        password_var: S2_PASSWORD
+      file:
+        path: null
+      exec:
+        program: null
+        args: []
+        timeout: 5s
+    tls:
+      ca_file: null
+      insecure_skip_verify: false
+    record_replay:
+      mode: off
+      fixtures_path: null

@@ -1,0 +1,1 @@
+- 2025-11-21: Implemented native SingleStore provider (pooling, TLS, credentials chain, record/replay) and landed AC1–AC10 integration suites plus governance checks.

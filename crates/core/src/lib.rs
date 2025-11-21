@@ -1,9 +1,14 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use ma_connector_jdbc_singlestore_native::{
+    config::{ConnectorsConfig, SinglestoreMode},
+    DatasetQuery, SinglestoreNativeProvider,
+};
 use ma_connector_yarn::{MockYarnProvider as MockYarnConnector, YarnProvider};
-use ma_freshness_provider::{FreshnessProvider as FixtureFreshnessProvider, MockFreshnessProvider};
+use ma_freshness_provider::{FreshnessObservation, FreshnessProvider, MockFreshnessProvider};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
+use rand::{rngs::SmallRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -211,6 +216,14 @@ mod specs {
                 })
                 .collect()
         }
+
+        pub fn service(&self, service_id: &str) -> Option<ServiceSpec> {
+            self.nodes
+                .iter()
+                .flat_map(|node| node.services.iter())
+                .find(|svc| svc.id == service_id)
+                .cloned()
+        }
     }
 
     impl RulesSpec {
@@ -395,6 +408,7 @@ pub struct RuntimeOptions {
     pub freshness_fixtures: Option<PathBuf>,
     pub jobs_path: PathBuf,
     pub yarn_fixtures: Option<PathBuf>,
+    pub connectors_path: PathBuf,
     pub duckdb_path: PathBuf,
     pub profile: String,
     pub rss_limit_mb: u64,
@@ -418,6 +432,7 @@ pub struct SpecBundle {
     pub rules: RulesSpec,
     pub freshness: specs::FreshnessSpec,
     pub jobs: specs::JobHealthSpec,
+    pub connectors: ConnectorsConfig,
     pub version_id: Uuid,
     pub loaded_at: DateTime<Utc>,
 }
@@ -428,6 +443,7 @@ impl SpecBundle {
         rules_path: &Path,
         freshness_path: &Path,
         jobs_path: &Path,
+        connectors_path: &Path,
     ) -> anyhow::Result<Self> {
         let topo_data = fs::read_to_string(topo_path)?;
         let rules_data = fs::read_to_string(rules_path)?;
@@ -441,14 +457,31 @@ impl SpecBundle {
         freshness.validate(&topology)?;
         let jobs: specs::JobHealthSpec = serde_yaml::from_str(&jobs_data)?;
         jobs.validate(&topology)?;
+        let connectors = load_connectors_config(connectors_path)?;
         Ok(Self {
             topology,
             rules,
             freshness,
             jobs,
+            connectors,
             version_id: Uuid::new_v4(),
             loaded_at: Utc::now(),
         })
+    }
+}
+
+fn load_connectors_config(path: &Path) -> anyhow::Result<ConnectorsConfig> {
+    match fs::read_to_string(path) {
+        Ok(data) => {
+            if data.trim().is_empty() {
+                Ok(ConnectorsConfig::default())
+            } else {
+                let parsed: ConnectorsConfig = serde_yaml::from_str(&data)?;
+                Ok(parsed)
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ConnectorsConfig::default()),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -491,6 +524,10 @@ impl RuntimeHandle {
         self.inner.dropped_jobs.load(Ordering::Relaxed)
     }
 
+    pub fn dropped_freshness(&self) -> usize {
+        self.inner.dropped_freshness.load(Ordering::Relaxed)
+    }
+
     pub fn request_reload(&self) {
         let _ = self.reload_tx.try_send(());
     }
@@ -513,6 +550,7 @@ struct RuntimeInner {
     metrics: Mutex<HashMap<String, VecDeque<MetricPoint>>>,
     endpoints: Mutex<HashMap<String, EndpointHealthRecord>>,
     dropped_count: Arc<AtomicUsize>,
+    dropped_freshness: Arc<AtomicUsize>,
     job_events: Mutex<HashMap<String, VecDeque<YarnAppRecord>>>,
     dropped_jobs: Arc<AtomicUsize>,
     event_tx: broadcast::Sender<RuntimeEvent>,
@@ -584,6 +622,7 @@ impl RuntimeInner {
             .send(RuntimeEvent::DatasetFreshness(record.clone()))
         {
             debug!(error = %err, "dataset broadcast failed");
+            self.dropped_freshness.fetch_add(1, Ordering::Relaxed);
         }
         let storage = Arc::clone(&self.storage);
         tokio::spawn(async move {
@@ -660,6 +699,7 @@ impl Runtime {
             &opts.rules_path,
             &opts.freshness_path,
             &opts.jobs_path,
+            &opts.connectors_path,
         )?;
         let anomaly_configs = AnomalyRuleConfig::from_specs(&specs.rules.anomalies)?;
         let (event_tx, _) = broadcast::channel(1024);
@@ -669,6 +709,7 @@ impl Runtime {
             metrics: Mutex::new(HashMap::new()),
             endpoints: Mutex::new(HashMap::new()),
             dropped_count: Arc::new(AtomicUsize::new(0)),
+            dropped_freshness: Arc::new(AtomicUsize::new(0)),
             job_events: Mutex::new(HashMap::new()),
             dropped_jobs: Arc::new(AtomicUsize::new(0)),
             event_tx,
@@ -689,16 +730,16 @@ impl Runtime {
         watcher.watch(&opts.rules_path, RecursiveMode::NonRecursive)?;
         watcher.watch(&opts.freshness_path, RecursiveMode::NonRecursive)?;
         watcher.watch(&opts.jobs_path, RecursiveMode::NonRecursive)?;
+        watcher.watch(&opts.connectors_path, RecursiveMode::NonRecursive)?;
 
         let fixture_path = opts
             .freshness_fixtures
             .clone()
             .unwrap_or_else(|| PathBuf::from("configs/examples/freshness.fixtures.yaml"));
-        let freshness_provider: Arc<dyn FixtureFreshnessProvider> =
-            Arc::new(MockFreshnessProvider::from_path(&fixture_path)?);
+        let freshness_sources = Arc::new(FreshnessSources::new(&fixture_path, &specs.connectors)?);
         let dataset_supervisor = Arc::new(DatasetSupervisor::new(
             handle.clone(),
-            freshness_provider.clone(),
+            freshness_sources.clone(),
         ));
         dataset_supervisor.apply(
             specs.freshness.datasets.clone(),
@@ -720,6 +761,7 @@ impl Runtime {
         let storage_clone = Arc::clone(&storage);
         let dataset_for_reload = dataset_supervisor.clone();
         let jobs_for_reload = job_supervisor.clone();
+        let fixture_path_for_reload = fixture_path.clone();
         let reload_task = tokio::spawn(async move {
             while let Some(_) = reload_rx.recv().await {
                 match SpecBundle::load(
@@ -727,8 +769,18 @@ impl Runtime {
                     &watcher_opts.rules_path,
                     &watcher_opts.freshness_path,
                     &watcher_opts.jobs_path,
+                    &watcher_opts.connectors_path,
                 ) {
                     Ok(bundle) => {
+                        match FreshnessSources::new(&fixture_path_for_reload, &bundle.connectors) {
+                            Ok(new_sources) => {
+                                dataset_for_reload.set_sources(Arc::new(new_sources));
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "failed to rebuild freshness sources");
+                                continue;
+                            }
+                        }
                         match AnomalyRuleConfig::from_specs(&bundle.rules.anomalies) {
                             Ok(configs) => runtime_handle.inner.set_anomaly_rules(configs),
                             Err(err) => warn!(error = %err, "failed to rebuild anomaly rules"),
@@ -777,7 +829,7 @@ impl Runtime {
 
 struct DatasetSupervisor {
     handle: RuntimeHandle,
-    provider: Arc<dyn FixtureFreshnessProvider>,
+    providers: Arc<RwLock<Arc<FreshnessSources>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     states: Arc<Mutex<HashMap<String, DatasetLoopState>>>,
 }
@@ -789,10 +841,10 @@ struct DatasetLoopState {
 }
 
 impl DatasetSupervisor {
-    fn new(handle: RuntimeHandle, provider: Arc<dyn FixtureFreshnessProvider>) -> Self {
+    fn new(handle: RuntimeHandle, providers: Arc<FreshnessSources>) -> Self {
         Self {
             handle,
-            provider,
+            providers: Arc::new(RwLock::new(providers)),
             tasks: Mutex::new(Vec::new()),
             states: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -815,13 +867,17 @@ impl DatasetSupervisor {
         }
     }
 
+    fn set_sources(&self, sources: Arc<FreshnessSources>) {
+        *self.providers.write() = sources;
+    }
+
     fn spawn_dataset(
         &self,
         dataset: FreshnessDataset,
         dataset_thresholds: Vec<ThresholdRuleConfig>,
     ) {
         let handle = self.handle.clone();
-        let provider = self.provider.clone();
+        let providers = Arc::clone(&self.providers);
         let states = Arc::clone(&self.states);
         let dataset_id = dataset.id.clone();
         let initial_state =
@@ -833,15 +889,28 @@ impl DatasetSupervisor {
                     last_status: "green".into(),
                     last_change: Utc::now(),
                 });
+        let service = match handle.specs().topology.service(&dataset.service_id) {
+            Some(svc) => svc,
+            None => {
+                warn!(
+                    dataset = %dataset.id,
+                    service_id = %dataset.service_id,
+                    "dataset references unknown service"
+                );
+                return;
+            }
+        };
         let task = tokio::spawn(async move {
             let poll = dataset.poll_interval();
             let base_sleep = TokioDuration::from_secs(std::cmp::max(1, poll.as_secs()));
             let mut last_status = initial_state.last_status;
             let mut last_change = initial_state.last_change;
+            let mut rng = SmallRng::from_entropy();
             loop {
                 let mut next_sleep = base_sleep;
                 let now = Utc::now();
-                let observation = provider.next_observation(&dataset.id, dataset.kind.as_str());
+                let sources = { providers.read().clone() };
+                let observation = sources.next_observation(&dataset, &service).await;
                 let (max_ts, rowcount, lag_s, status, reason) = match observation {
                     Ok(obs) => {
                         let lag = (now - obs.max_ts).num_seconds().max(0);
@@ -882,6 +951,7 @@ impl DatasetSupervisor {
                         },
                     );
                 }
+                let next_sleep = sources.jitter_sleep(&dataset, next_sleep, &mut rng);
                 sleep(next_sleep).await;
             }
         });
@@ -985,6 +1055,80 @@ fn job_monitor_key(monitor: &JobMonitor) -> String {
         .collect();
     parts.sort();
     format!("{}::{}", monitor.service_id, parts.join(","))
+}
+
+struct FreshnessSources {
+    fixtures: Arc<MockFreshnessProvider>,
+    singlestore_mode: SinglestoreMode,
+    singlestore_native: Option<Arc<SinglestoreNativeProvider>>,
+    singlestore_jitter_pct: u8,
+}
+
+impl FreshnessSources {
+    fn new(fixtures_path: &Path, connectors: &ConnectorsConfig) -> anyhow::Result<Self> {
+        let fixtures = Arc::new(MockFreshnessProvider::from_path(fixtures_path)?);
+        let singlestore_native = if connectors.singlestore.mode == SinglestoreMode::NativeMysql {
+            Some(Arc::new(SinglestoreNativeProvider::new(
+                connectors.singlestore.native.clone(),
+            )?))
+        } else {
+            None
+        };
+        Ok(Self {
+            fixtures,
+            singlestore_mode: connectors.singlestore.mode.clone(),
+            singlestore_native,
+            singlestore_jitter_pct: connectors.singlestore.native.pool.jitter_pct,
+        })
+    }
+
+    async fn next_observation(
+        &self,
+        dataset: &FreshnessDataset,
+        service: &ServiceSpec,
+    ) -> anyhow::Result<FreshnessObservation> {
+        if matches!(dataset.kind, FreshnessKind::Singlestore)
+            && matches!(self.singlestore_mode, SinglestoreMode::NativeMysql)
+        {
+            if let Some(native) = &self.singlestore_native {
+                let query = build_dataset_query(dataset, service);
+                return native.next_observation(&query).await;
+            }
+        }
+        self.fixtures
+            .next_observation(&dataset.id, dataset.kind.as_str())
+            .map_err(|err| err.into())
+    }
+
+    fn jitter_sleep(
+        &self,
+        dataset: &FreshnessDataset,
+        base: TokioDuration,
+        rng: &mut SmallRng,
+    ) -> TokioDuration {
+        if matches!(dataset.kind, FreshnessKind::Singlestore)
+            && matches!(self.singlestore_mode, SinglestoreMode::NativeMysql)
+            && self.singlestore_jitter_pct > 0
+        {
+            let pct = self.singlestore_jitter_pct as f64 / 100.0;
+            let delta = rng.gen_range(-pct..pct);
+            let millis = base.as_millis() as f64 * (1.0 + delta);
+            TokioDuration::from_millis(millis.max(1.0) as u64)
+        } else {
+            base
+        }
+    }
+}
+
+fn build_dataset_query(dataset: &FreshnessDataset, service: &ServiceSpec) -> DatasetQuery {
+    DatasetQuery::new(
+        &dataset.id,
+        &dataset.database,
+        &dataset.table,
+        &dataset.ts_expr,
+        dataset.r#where.clone(),
+        &service.endpoint,
+    )
 }
 
 async fn run_job_loop(

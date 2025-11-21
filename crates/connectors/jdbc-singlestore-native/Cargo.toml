@@ -1,0 +1,25 @@
+[package]
+name = "ma-connector-jdbc-singlestore-native"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+url.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+ma-freshness-provider = { path = "../../freshness-provider" }
+mysql_async = { version = "0.36.1", default-features = false, features = ["chrono", "default-rustls-no-provider"] }
+tokio-rustls = "0.25"
+rustls = "0.23"
+tokio-util = { version = "0.7", features = ["codec"] }
+tokio-stream.workspace = true
+humantime-serde = "1.1"
+dashmap.workspace = true

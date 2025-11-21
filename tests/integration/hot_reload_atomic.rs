@@ -9,6 +9,7 @@ fn invalid_specs_rejected_valid_applied() {
     let rules = tmp.path().join("rules.yaml");
     let freshness = tmp.path().join("freshness.yaml");
     let jobs = tmp.path().join("jobs.yaml");
+    let connectors = tmp.path().join("connectors.yaml");
     fs::write(
         &topo,
         r#"v: 1
@@ -37,7 +38,31 @@ datasets: []
     )
     .unwrap();
     fs::write(&jobs, "v: 1\nmonitors: []\n").unwrap();
-    SpecBundle::load(&topo, &rules, &freshness, &jobs).expect("valid load");
+    fs::write(
+        &connectors,
+        r#"v: 1
+singlestore:
+  mode: mock
+  native:
+    pool:
+      max_connections: 4
+      connect_timeout: 2s
+      query_timeout: 1500ms
+      jitter_pct: 10
+    credentials:
+      env: {}
+      file: null
+      exec: null
+    tls:
+      ca_file: null
+      insecure_skip_verify: false
+    record_replay:
+      mode: off
+      fixtures_path: null
+"#,
+    )
+    .unwrap();
+    SpecBundle::load(&topo, &rules, &freshness, &jobs, &connectors).expect("valid load");
     fs::write(&topo, "v: 1\nnodes: []\n").unwrap();
-    assert!(SpecBundle::load(&topo, &rules, &freshness, &jobs).is_err());
+    assert!(SpecBundle::load(&topo, &rules, &freshness, &jobs, &connectors).is_err());
 }

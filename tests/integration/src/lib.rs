@@ -38,6 +38,7 @@ impl RuntimeFixture {
                 freshness_fixtures: Some(spec.fixtures.clone()),
                 jobs_path: spec.jobs.clone(),
                 yarn_fixtures: Some(spec.yarn_fixtures.clone()),
+                connectors_path: spec.connectors.clone(),
                 duckdb_path: spec.db_path(),
                 profile: "tiny".into(),
                 rss_limit_mb: 512,
@@ -85,6 +86,7 @@ pub async fn start_runtime_with_mock() -> RuntimeFixture {
             freshness_fixtures: Some(fixtures_path),
             jobs_path: spec.jobs.clone(),
             yarn_fixtures: Some(spec.yarn_fixtures.clone()),
+            connectors_path: spec.connectors.clone(),
             duckdb_path: spec.db_path(),
             profile: "tiny".to_string(),
             rss_limit_mb: u64::MAX,
@@ -108,6 +110,7 @@ struct SpecFixture {
     fixtures: PathBuf,
     jobs: PathBuf,
     yarn_fixtures: PathBuf,
+    connectors: PathBuf,
 }
 
 impl SpecFixture {
@@ -119,6 +122,7 @@ impl SpecFixture {
         let fixtures = tmp.path().join("freshness.fixtures.yaml");
         let jobs = tmp.path().join("jobs.yaml");
         let yarn_fixtures = tmp.path().join("yarn.fixtures.yaml");
+        let connectors = tmp.path().join("connectors.yaml");
         fs::write(
             &topology,
             r#"v: 1
@@ -167,6 +171,7 @@ datasets:
         fs::write(&fixtures, "v: 1\ndatasets: []\n").unwrap();
         fs::write(&jobs, "v: 1\nmonitors: []\n").unwrap();
         fs::write(&yarn_fixtures, "v: 1\nmonitors: []\n").unwrap();
+        fs::write(&connectors, default_connectors()).unwrap();
         Self {
             tmp,
             topology,
@@ -175,6 +180,7 @@ datasets:
             fixtures,
             jobs,
             yarn_fixtures,
+            connectors,
         }
     }
 
@@ -254,6 +260,11 @@ datasets:
     #[allow(dead_code)]
     fn yarn_fixtures_path(&self) -> &Path {
         &self.yarn_fixtures
+    }
+
+    #[allow(dead_code)]
+    fn connectors_path(&self) -> &Path {
+        &self.connectors
     }
 }
 
@@ -442,6 +453,7 @@ pub struct FreshnessEnv {
     pub fixtures: PathBuf,
     pub jobs: PathBuf,
     pub yarn_fixtures: PathBuf,
+    pub connectors: PathBuf,
     pub duckdb: PathBuf,
 }
 
@@ -455,6 +467,7 @@ impl FreshnessEnv {
             fixtures: tmp.path().join("freshness.fixtures.yaml"),
             jobs: tmp.path().join("jobs.yaml"),
             yarn_fixtures: tmp.path().join("yarn.fixtures.yaml"),
+            connectors: tmp.path().join("connectors.yaml"),
             duckdb: tmp.path().join("freshness.duckdb"),
             _tmp: tmp,
         };
@@ -464,6 +477,7 @@ impl FreshnessEnv {
         env.write_fixtures(default_fixtures());
         env.write_jobs("v: 1\nmonitors: []\n");
         fs::write(&env.yarn_fixtures, "v: 1\nmonitors: []\n").expect("yarn fixtures write");
+        env.write_connectors(default_connectors());
         env
     }
 
@@ -491,6 +505,10 @@ impl FreshnessEnv {
         fs::write(&self.yarn_fixtures, contents).expect("yarn fixtures write");
     }
 
+    pub fn write_connectors(&self, contents: &str) {
+        fs::write(&self.connectors, contents).expect("connectors write");
+    }
+
     pub async fn start_runtime(&self) -> Result<FreshnessRuntime> {
         let store = Arc::new(DuckDbStore::new(StoreMode::Cli, &self.duckdb)?);
         store.init().await?;
@@ -502,6 +520,7 @@ impl FreshnessEnv {
                 freshness_fixtures: Some(self.fixtures.clone()),
                 jobs_path: self.jobs.clone(),
                 yarn_fixtures: Some(self.yarn_fixtures.clone()),
+                connectors_path: self.connectors.clone(),
                 duckdb_path: self.duckdb.clone(),
                 profile: "tiny".to_string(),
                 rss_limit_mb: 500,
@@ -558,6 +577,8 @@ impl FreshnessEnv {
             .arg(&self.jobs)
             .arg("--yarn-fixtures")
             .arg(&self.yarn_fixtures)
+            .arg("--connectors")
+            .arg(&self.connectors)
             .arg("--duckdb")
             .arg(temp_db.path())
             .arg("ops")
@@ -610,6 +631,8 @@ impl FreshnessEnv {
             .arg(&self.jobs)
             .arg("--yarn-fixtures")
             .arg(&self.yarn_fixtures)
+            .arg("--connectors")
+            .arg(&self.connectors)
             .arg("--duckdb")
             .arg(temp_db.path())
             .arg("ops")
@@ -659,6 +682,8 @@ impl FreshnessEnv {
             .arg(&self.jobs)
             .arg("--yarn-fixtures")
             .arg(&self.yarn_fixtures)
+            .arg("--connectors")
+            .arg(&self.connectors)
             .arg("--duckdb")
             .arg(duckdb_path)
             .arg("ops")
@@ -728,4 +753,67 @@ datasets:
       - max_ts: "2025-01-01T00:00:00Z"
         rowcount: 100
 "#
+}
+
+fn default_connectors() -> &'static str {
+    r#"v: 1
+singlestore:
+  mode: mock
+  native:
+    pool:
+      max_connections: 4
+      connect_timeout: 2s
+      query_timeout: 1500ms
+      jitter_pct: 10
+    credentials:
+      env:
+        dsn_var: S2_DSN
+        user_var: S2_USER
+        password_var: S2_PASSWORD
+      file:
+        path: null
+      exec:
+        program: null
+        args: []
+        timeout: 5s
+    tls:
+      ca_file: null
+      insecure_skip_verify: false
+    record_replay:
+      mode: off
+      fixtures_path: null
+"#
+}
+
+pub fn native_connectors_with_replay(path: &Path) -> String {
+    format!(
+        "v: 1
+singlestore:
+  mode: native-mysql
+  native:
+    pool:
+      max_connections: 4
+      connect_timeout: 2s
+      query_timeout: 1500ms
+      jitter_pct: 10
+    credentials:
+      env:
+        dsn_var: S2_DSN
+        user_var: S2_USER
+        password_var: S2_PASSWORD
+      file:
+        path: null
+      exec:
+        program: null
+        args: []
+        timeout: 5s
+    tls:
+      ca_file: null
+      insecure_skip_verify: false
+    record_replay:
+      mode: replay
+      fixtures_path: \"{}\"
+",
+        path.display()
+    )
 }

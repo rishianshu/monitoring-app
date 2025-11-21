@@ -15,6 +15,7 @@ async fn sampler_writes_yarn_app_rows() -> Result<()> {
     let jobs = tmp.path().join("jobs.yaml");
     let fixtures = tmp.path().join("freshness.fixtures.yaml");
     let yarn_fixtures = tmp.path().join("yarn.fixtures.yaml");
+    let connectors = tmp.path().join("connectors.yaml");
     fs::write(
         &topology,
         r#"v: 1
@@ -65,6 +66,29 @@ monitors:
             finishedTime: null
 "#,
     )?;
+    fs::write(
+        &connectors,
+        r#"v: 1
+singlestore:
+  mode: mock
+  native:
+    pool:
+      max_connections: 4
+      connect_timeout: 2s
+      query_timeout: 1500ms
+      jitter_pct: 10
+    credentials:
+      env: {}
+      file: null
+      exec: null
+    tls:
+      ca_file: null
+      insecure_skip_verify: false
+    record_replay:
+      mode: off
+      fixtures_path: null
+"#,
+    )?;
     let storage = Arc::new(MockStorage::default());
     let runtime = Runtime::start(
         RuntimeOptions {
@@ -74,6 +98,7 @@ monitors:
             freshness_fixtures: Some(fixtures.clone()),
             jobs_path: jobs.clone(),
             yarn_fixtures: Some(yarn_fixtures.clone()),
+            connectors_path: connectors.clone(),
             duckdb_path: tmp.path().join("jobs.duckdb"),
             profile: "tiny".into(),
             rss_limit_mb: 512,

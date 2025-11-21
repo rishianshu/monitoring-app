@@ -31,6 +31,8 @@ struct Cli {
     jobs: PathBuf,
     #[arg(long)]
     yarn_fixtures: Option<PathBuf>,
+    #[arg(long, default_value = "configs/connectors.yaml")]
+    connectors: PathBuf,
     #[arg(long, default_value = "monitoring.duckdb")]
     duckdb: PathBuf,
     #[arg(long, default_value = "tiny")]
@@ -103,17 +105,35 @@ async fn main() -> anyhow::Result<()> {
     match cli.command.clone().unwrap_or(CliCommand::Status) {
         CliCommand::Status => run_status(&cli).await,
         CliCommand::TopoLoad { path } => {
-            SpecBundle::load(&path, &cli.rules, &cli.freshness, &cli.jobs)?;
+            SpecBundle::load(
+                &path,
+                &cli.rules,
+                &cli.freshness,
+                &cli.jobs,
+                &cli.connectors,
+            )?;
             println!("Topology validated ({}).", path.display());
             Ok(())
         }
         CliCommand::RulesLoad { path } => {
-            SpecBundle::load(&cli.topology, &path, &cli.freshness, &cli.jobs)?;
+            SpecBundle::load(
+                &cli.topology,
+                &path,
+                &cli.freshness,
+                &cli.jobs,
+                &cli.connectors,
+            )?;
             println!("Rules validated ({}).", path.display());
             Ok(())
         }
         CliCommand::Explain { query } => {
-            let bundle = SpecBundle::load(&cli.topology, &cli.rules, &cli.freshness, &cli.jobs)?;
+            let bundle = SpecBundle::load(
+                &cli.topology,
+                &cli.rules,
+                &cli.freshness,
+                &cli.jobs,
+                &cli.connectors,
+            )?;
             println!(
                 "Explain {}: version {} loaded {}",
                 query, bundle.version_id, bundle.loaded_at
@@ -137,6 +157,7 @@ async fn run_status(cli: &Cli) -> anyhow::Result<()> {
             freshness_fixtures: cli.freshness_fixtures.clone(),
             jobs_path: cli.jobs.clone(),
             yarn_fixtures: cli.yarn_fixtures.clone(),
+            connectors_path: cli.connectors.clone(),
             duckdb_path: cli.duckdb.clone(),
             profile: cli.profile.clone(),
             rss_limit_mb: 2500,

@@ -50,6 +50,9 @@ impl FreshnessProvider for MockFreshnessProvider {
             .get_mut(dataset_id)
             .context("dataset not found in fixtures")?;
         let obs = cursor.next_obs();
+        if let Some(err) = obs.error {
+            anyhow::bail!(err);
+        }
         Ok(FreshnessObservation {
             max_ts: obs.max_ts,
             rowcount: obs.rowcount,
@@ -75,6 +78,8 @@ struct FixtureObservation {
     #[serde(deserialize_with = "deserialize_rfc3339")]
     max_ts: DateTime<Utc>,
     rowcount: i64,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 struct FixtureCursor {

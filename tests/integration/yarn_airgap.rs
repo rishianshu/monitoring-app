@@ -23,8 +23,14 @@ monitors:
       queue: root.default
 "#,
     );
-    let err = SpecBundle::load(&env.topology, &env.rules, &env.freshness, &env.jobs)
-        .expect_err("spec should fail");
+    let err = SpecBundle::load(
+        &env.topology,
+        &env.rules,
+        &env.freshness,
+        &env.jobs,
+        &env.connectors,
+    )
+    .expect_err("spec should fail");
     assert!(
         err.to_string().contains("unknown service"),
         "unexpected error {err}"
